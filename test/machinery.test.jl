@@ -27,14 +27,13 @@
 #   H. active rejects a Bool input
 #   I. chunk_size M > 1    == chunk_size 1          (an M-block chunk replayed K times == depth)
 #   J. CompiledHLOModel    == the same two stacks driven by hand
-#   L. a full LayerStack == the hand-built chunk (depth, chunk and outputs taken from the stack)
+#   L. (a full BioFoldCore.LayerStack is tested in BioFoldCore, via its StableHLOModels extension)
 #   M. stacked forward     frees chunk k-1's outputs once replaced; never the caller's inputs
 #   N. stacked backward    frees what it is done with; never the caller's inputs or ct, and a repeat walk agrees
 #   K. shared_ps = true    == a weight-TIED stack vs an untied one given identical parameters;
 #                             `dps` must be the SUM over replays
 
 import StableHLOModels: Lux, Reactant
-import BioFoldCore
 import Random
 using Test, StableHLOModels, Enzyme
 
@@ -288,26 +287,6 @@ const _TOL = 1.0f-4
             @test _rel(g.dinputs.z, g_ck1.dinputs.z) < _TOL
             @test _dps_rel(g.dps) < _TOL
         end
-    end
-
-    @testset "L. a full LayerStack builds its own chunk" begin
-        # The model-facing form: hand over the WHOLE stack; depth, chunk and outputs come from it.
-        # Same `ps` layout as `TestStack`, so the same parameters serve both.
-        ls = BioFoldCore.LayerStack(_ -> TestBlock(_C), depth; outputs=(:s, :z))
-        for M in (1, 2)
-            ml = CompiledHLOStack(ls, inputs, pf_d, stf_d, ct; chunk_size=M)
-            @test ml.depth == depth
-            @test chunk_size(ml) == M
-            @test output_keys(ml) == (:s, :z)
-            out, _ = forward(ml, inputs, pf_d, stf_d)
-            g = backward(ml, inputs, pf_d, stf_d, ct)
-            @test _rel(out.s, r_out.s) < _TOL
-            @test _rel(out.z, r_out.z) < _TOL
-            @test _rel(g.dinputs.s, g_ck1.dinputs.s) < _TOL
-            @test _dps_rel(g.dps) < _TOL
-        end
-        @test_throws ArgumentError CompiledHLOStack(ls, inputs, pf_d, stf_d, ct; depth)
-        @test_throws ArgumentError CompiledHLOStack(ls, inputs, pf_d, stf_d, ct; shared_ps=true)
     end
 
     @testset "J. CompiledHLOModel == the same stacks driven by hand" begin

@@ -27,7 +27,7 @@ All three implement `forward` / `backward` / `active_keys` / `output_keys` / `ct
 
 # Where the architectures live
 
-This package is architecture-agnostic and depends on no model package. A particular model's
+This package is architecture-agnostic and depends on no model package and no BioFold package. A particular model's
 assembly — the factory that builds its entries, the glue that chains them, and the `forward` /
 `backward` methods dispatched on its `CompiledHLOModel{StaticSymbol{:name}}` — lives in a
 **package extension of that model**: `LuxAlphaFold2StableHLOModelsExt`,
@@ -41,10 +41,10 @@ exists.
 module StableHLOModels
 
 using Enzyme: Enzyme, Reverse, Const
-using BioFoldCore: BioFoldCore
 using Lux: Lux
 using Random: Random, AbstractRNG
 using Reactant: Reactant, @compile
+using SafeTensors: SafeTensors
 using Serialization: Serialization
 using Static: Static, StaticBool, StaticSymbol, True, False, static
 using TOML: TOML

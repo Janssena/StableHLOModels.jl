@@ -85,30 +85,6 @@ struct CompiledHLOStack{L,DK,OK,CK,M,SH<:StaticBool,DP<:StaticBool,PP,PK,F,V,Z} 
     ct_zeros::Z
 end
 
-"""
-    CompiledHLOStack(stack::BioFoldCore.LayerStack, inputs, ps, st, ct; chunk_size=1, kwargs...)
-
-Compile a model's own **full** `LayerStack`: the chunk is `chunk_stack(stack, chunk_size)` (`M` copies
-of the stack's `block_1`), `depth` is `length(stack)`, and `outputs` defaults to the stack's declared
-`stack_outputs`, so the probe forward never runs. Every other keyword is as in the method above.
-
-Unlike that method, `stack` is the whole stack, not one chunk: this is the form every model's build
-uses, and it replaces building the chunk layer by hand at each call site. It requires identical
-blocks (`chunk_stack` throws otherwise) and is always untied — a weight-tied replay takes the plain
-block through the method above with `shared_ps = true`.
-"""
-function CompiledHLOStack(stack::BioFoldCore.LayerStack, inputs, ps, st, ct;
-    chunk_size::Int=1,
-    outputs::Union{Nothing,Tuple{Vararg{Symbol}}}=BioFoldCore.stack_outputs(stack),
-    kwargs...)
-    haskey(kwargs, :depth) && throw(ArgumentError(
-        "`depth` is `length(stack)` for a LayerStack; pass the full stack instead"))
-    get(kwargs, :shared_ps, false) in (true, static(true)) && throw(ArgumentError(
-        "a LayerStack is untied; for weight-tied replay pass the plain block with shared_ps=true"))
-    return _compiled_hlo_stack(BioFoldCore.chunk_stack(stack, chunk_size), inputs, ps, st, ct;
-        depth=length(stack), chunk_size, outputs, kwargs...)
-end
-
 CompiledHLOStack(layer_, inputs, ps, st, ct; kwargs...) =
     _compiled_hlo_stack(layer_, inputs, ps, st, ct; kwargs...)
 

@@ -1,3 +1,12 @@
+# TODO(save_hlo): checkpointing is experimental and only partially tested.
+#   * Tested: spec/manifest round-trip with `build = false` (test/save.test.jl), one tiny `Dense`
+#     compile round-trip (test/save_build.test.jl), and AlphaFold2 as the one real architecture
+#     (LuxAlphaFold2/test/hlo/checkpoint.test.jl).
+#   * Untested: round-trips of `CompiledHLOStack` / `CompiledHLOModel` in this package; AlphaFold3 and
+#     Boltz2 (they define no `HLOBuildSpec` / `build_hlo` methods yet); stability of the format across
+#     package versions (`Serialization` records concrete types).
+#   * A load recompiles; it is a reproducible rebuild, not a compile cache.
+
 # ── saving and loading ──────────────────────────────────────────────────────────────────────────
 #
 # What CANNOT be saved, and why the format is shaped the way it is.
@@ -30,7 +39,7 @@
 #
 # Two mechanisms rather than one, deliberately. `ps` is the large numeric payload and goes to
 # safetensors because that is already this repo's weight interchange format
-# (`BioFoldCore.read_state_dict`, `LuxAlphaFold2.load_alphafold2_weights!`) — a checkpoint's parameters
+# (the flat dot-joined-path layout BioFold's model packages read, e.g. `LuxAlphaFold2.load_alphafold2_weights!`) — a checkpoint's parameters
 # are the SAME parameters, so they stay loadable by anything that reads weights, including a native
 # non-compiled model. The layer object and `st` cannot go there: they are structs, rngs, StaticBools
 # and `nothing`s, not arrays, and `Serialization` is the only thing that round-trips them.
@@ -223,12 +232,46 @@ materialize_inputs(s::HLOBuildSpec) =
 # reloaded model resume mid-recycle. Generic default: nothing is scratch.
 _reset_scratch(::HLOBuildSpec, st) = st
 
+# ── flat parameter (de)serialisation ────────────────────────────────────────────────────────────
+#
+# `ps` ↔ `Dict{String,Array}` keyed by dot-joined leaf paths (`blocks.block_1.linear.weight`). The same
+# layout BioFoldCore's `flatten_params` / `load_flat_weights!` use, kept here so this package has no
+# BioFold dependency; the two are interchangeable on disk.
+
+_join(prefix, k) = isempty(prefix) ? string(k) : string(prefix, ".", k)
+
+function _flatten_params(ps)
+    d = Dict{String,Array}()
+    _flatten_params!(d, ps, "")
+    return d
+end
+_flatten_params!(d, x::NamedTuple, prefix) =
+    (for k in keys(x); _flatten_params!(d, x[k], _join(prefix, k)); end; d)
+_flatten_params!(d, x::Tuple, prefix) =
+    (for (i, v) in enumerate(x); _flatten_params!(d, v, _join(prefix, i)); end; d)
+_flatten_params!(d, x::AbstractArray, prefix) = (d[prefix] = collect(x); d)
+
+# Copy INTO `ps`; every array leaf must have a key (extra keys are ignored).
+_load_flat!(ps, sd::AbstractDict; prefix::AbstractString="") = (_load_flat!(ps, sd, prefix); ps)
+_load_flat!(x::NamedTuple, sd, prefix) =
+    (for k in keys(x); _load_flat!(x[k], sd, _join(prefix, k)); end)
+_load_flat!(x::Tuple, sd, prefix) =
+    (for (i, v) in enumerate(x); _load_flat!(v, sd, _join(prefix, i)); end)
+function _load_flat!(x::AbstractArray, sd, prefix)
+    haskey(sd, prefix) || throw(ArgumentError("load_hlo: missing parameter $(repr(prefix))"))
+    x .= sd[prefix]
+    return
+end
+
 # ── saving ──────────────────────────────────────────────────────────────────────────────────────
 
 """
     save_hlo(path, spec::HLOBuildSpec, ps, st; force = false) -> path
 
 Write a compiled model to `path` as a directory, as `spec` + `ps` + `st`.
+
+!!! warning "Experimental"
+    Checkpointing is only partially tested; see the `TODO(save_hlo)` note at the top of `save.jl`.
 
 The XLA executables are **not** written — they cannot be, through any API Reactant exposes today
 (the reasoning is at the top of `save.jl`). What is written is everything needed for
@@ -274,8 +317,8 @@ function save_hlo(path::AbstractString, spec::HLOBuildSpec, ps, st; force::Bool=
     ps_h = cpu(ps)
     st_h = _reset_scratch(spec, cpu(st))
 
-    flat = BioFoldCore.flatten_params(ps_h)
-    BioFoldCore.write_state_dict(joinpath(path, "params.safetensors"), flat)
+    flat = _flatten_params(ps_h)
+    SafeTensors.serialize(joinpath(path, "params.safetensors"), flat)
     Serialization.serialize(joinpath(path, "spec.jls"), spec)
     Serialization.serialize(joinpath(path, "state.jls"), st_h)
 
@@ -374,6 +417,9 @@ end
 
 Load a checkpoint written by [`save_hlo`](@ref) and recompile it.
 
+!!! warning "Experimental"
+    Checkpointing is only partially tested; see the `TODO(save_hlo)` note at the top of `save.jl`.
+
 **This recompiles from scratch**, and takes as long as the original build did. The XLA executables
 are not in the file because Reactant cannot serialize them; the checkpoint's job is to make the
 rebuild need no arguments, not to make it fast. Pass `build = false` to get the weights and the spec
@@ -429,8 +475,7 @@ function load_hlo(path::AbstractString; build::Bool=true, dev=Lux.reactant_devic
     # here instead of a shape mismatch several compiles later. The rng is irrelevant — every leaf is
     # overwritten — but it must be there, so it is fixed rather than arbitrary.
     ps_h, _ = Lux.setup(Random.Xoshiro(0), spec.layer)
-    BioFoldCore.load_flat_weights!(ps_h,
-        BioFoldCore.read_state_dict(joinpath(path, "params.safetensors")))
+    _load_flat!(ps_h, SafeTensors.load_safetensors(joinpath(path, "params.safetensors")))
 
     model = build ? build_hlo(spec, ps_h, st_h; dev, verbose, compile_options) : nothing
     return (; model, ps=dev(ps_h), st=dev(st_h), spec)
