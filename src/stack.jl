@@ -86,9 +86,17 @@ struct CompiledHLOStack{L,DK,OK,CK,M,SH<:StaticBool,DP<:StaticBool,PP,PK,F,V,Z} 
 end
 
 CompiledHLOStack(layer_, inputs, ps, st, ct; kwargs...) =
-    _compiled_hlo_stack(layer_, inputs, ps, st, ct; kwargs...)
+    compiled_hlo_stack(layer_, inputs, ps, st, ct; kwargs...)
 
-function _compiled_hlo_stack(layer_, inputs, ps, st, ct;
+"""
+    compiled_hlo_stack(chunk_layer, inputs, ps, st, ct; depth, kwargs...)
+
+The plain-layer constructor behind `CompiledHLOStack(chunk_layer, …)`, with the same keywords. It is a
+separate, non-extensible function so that an extension adding a `CompiledHLOStack` method for its own
+stack type (e.g. `BioFoldCore.LayerStack`, whose `chunk_stack` returns another `LayerStack`) can build
+the chunk and then hand it here without dispatching back into itself. Not exported.
+"""
+function compiled_hlo_stack(layer_, inputs, ps, st, ct;
     depth::Int,
     chunk_size::Int=1,
     active::Union{Nothing,Tuple{Vararg{Symbol}}}=nothing,

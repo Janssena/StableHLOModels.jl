@@ -50,6 +50,7 @@ using Static: Static, StaticBool, StaticSymbol, True, False, static
 using TOML: TOML
 
 export AbstractHLOModule, CompiledHLOModule, CompiledHLOStack, CompiledHLOModel
+public compiled_hlo_stack
 export forward, backward, value_and_gradient, compile_backward, active_keys, output_keys,
     ct_keys, ct_zeros
 export entry_names, entries, entry, model_name, chunk_size, output_shapes, hlo_precision, prepare_params
