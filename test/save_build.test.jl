@@ -71,13 +71,7 @@ end
     end
 end
 
-# ── the real thing, opt-in ──────────────────────────────────────────────────────────────────────
-# ~8 minutes: a full AlphaFold2 compile, then a second one for the load. Guarded rather than
-# deleted because it is the only test that exercises `_reset_scratch`, the AF2 `build_hlo` methods,
-# and a checkpoint holding a genuinely large `ps`.
-
-if get(ENV, "LUXFOLD_TEST_AF2_CHECKPOINT", "0") == "1"
-    include("save_alphafold2.test.jl")
-else
-    @info "skipping the AlphaFold2 checkpoint round-trip; set LUXFOLD_TEST_AF2_CHECKPOINT=1 to run it"
-end
+# The real-architecture round-trip — the only test of an actual `build_hlo` method and of a
+# checkpoint holding a large `ps` — now lives with the architecture it checks, in
+# `lib/LuxAlphaFold2/test/hlo/checkpoint.test.jl`. It cannot live here: this package deliberately does
+# not depend on any model.

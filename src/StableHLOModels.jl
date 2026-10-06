@@ -30,8 +30,8 @@ All three implement `forward` / `backward` / `active_keys` / `output_keys` / `ct
 This package is architecture-agnostic and depends on no model package. A particular model's
 assembly — the factory that builds its entries, the glue that chains them, and the `forward` /
 `backward` methods dispatched on its `CompiledHLOModel{StaticSymbol{:name}}` — lives in a
-**package extension of that model**: `AlphaFold2StableHLOModelsExt`,
-`AlphaFold3StableHLOModelsExt`, `Boltz2StableHLOModelsExt`. Loading this package alongside the
+**package extension of that model**: `LuxAlphaFold2StableHLOModelsExt`,
+`LuxAlphaFold3StableHLOModelsExt`, `LuxBoltz2StableHLOModelsExt`. Loading this package alongside the
 model package is what brings them into scope.
 
 The dependency therefore runs model → StableHLOModels, in the one direction that works: the glue
@@ -41,7 +41,7 @@ exists.
 module StableHLOModels
 
 using Enzyme: Enzyme, Reverse, Const
-using LuxFoldCore: LuxFoldCore
+using BioFoldCore: BioFoldCore
 using Lux: Lux
 using Random: Random, AbstractRNG
 using Reactant: Reactant, @compile
@@ -52,7 +52,7 @@ using TOML: TOML
 export AbstractHLOModule, CompiledHLOModule, CompiledHLOStack, CompiledHLOModel
 export forward, backward, value_and_gradient, compile_backward, active_keys, output_keys,
     ct_keys, ct_zeros
-export entry_names, entries, entry, model_name, chunk_size, output_shapes
+export entry_names, entries, entry, model_name, chunk_size, output_shapes, hlo_precision, prepare_params
 export PROBE_SECONDS, COMPILE_TIMES, reset_compile_times!
 
 # Saving and loading (see `src/save.jl`)

@@ -8,7 +8,7 @@
 #   "build_hlo"     ONE small real compile, to prove the factory extension point works end to end
 #                   and that a loaded model actually runs.
 #   "alphafold2"    the full AF2 round-trip. ~8 minutes, so it is opt-in:
-#                       LUXFOLD_TEST_AF2_CHECKPOINT=1 julia --project=lib/StableHLOModels/test ...
+#                       BIOFOLD_TEST_AF2_CHECKPOINT=1 julia --project=lib/StableHLOModels/test ...
 
 import StableHLOModels: Lux, Reactant
 import Random

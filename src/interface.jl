@@ -20,11 +20,39 @@ abstract type AbstractHLOModule end
 
 """
     forward(m::AbstractHLOModule, inputs::NamedTuple, ps, st) -> (outputs, st_updated)
+
+!!! warning "`inputs` may be consumed"
+    A compiled call may **donate** its input buffers — XLA writes an output into an input's memory
+    instead of allocating, and that input's contents are undefined afterwards. Reactant asks for
+    this by default, and it is wanted: it is a large part of why a fold model fits in memory at all.
+
+    The consequence is that `inputs` is not guaranteed to survive the call. **Build a fresh
+    `inputs` for every call**, as the architectures' glue does — a recycling loop already rebuilds
+    its carry each iteration, which is why the pattern usually holds without anyone noticing.
+
+    Not every argument is at risk. Measured on AlphaFold2's structure module, exactly one input is
+    clobbered per call while `ps` (all 45 leaves), `ct` and the other inputs are untouched: an
+    argument is only exposed when Reactant marks it donated (the traced program does not return it
+    verbatim) AND XLA finds an output of matching buffer size to alias into. A caller cannot
+    predict which one that will be, so the rule is per-call freshness, not per-argument care.
+
+    A donated buffer holds plausible garbage rather than raising, so the failure is SILENT. To opt
+    out entirely, build with
+    `compile_options = Reactant.CompileOptions(donated_args = :none)`, at the cost of the memory
+    donation buys.
 """
 function forward end
 
 """
     backward(m::AbstractHLOModule, inputs::NamedTuple, ps, st, ct::NamedTuple) -> (; dinputs, dps)
+
+!!! warning "`inputs` may be consumed, and a preceding `forward` may already have consumed it"
+    A VJP needs the primal point — there is no differentiating at `x` without `x` — so this re-reads
+    the very `inputs` a `forward` was given, and donates them in turn (see [`forward`](@ref)).
+
+    So `forward` followed by `backward` **on the same buffers** computes the gradient at a CORRUPTED
+    point: not a crash, not a `NaN`, but the derivative of the right function at the wrong input.
+    Hand `backward` a freshly built `inputs`, exactly as `forward` requires.
 """
 function backward end
 

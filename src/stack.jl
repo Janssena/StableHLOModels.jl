@@ -40,7 +40,16 @@ This is the package's reason to exist. Two measured facts about Reactant motivat
   is prohibitively expensive (a chunked, rolled attention layer's reverse pass can hang rather than
   just being slow — see `memory/lta_chunked_reverse_hangs.md`). Calling `backward` on such a stack
   raises rather than returning something wrong. (default: `true`)
-- `active`, `diff_params`, `compile_options`: as in [`CompiledHLOModule`](@ref).
+- `outputs`: the output KEYS one chunk produces, declared. Left `nothing`, they are discovered by
+  EXECUTING the compiled chunk once at construction — a real forward of a whole block at full
+  size, whose intermediates then sit on the device until a GC: for AlphaFold2's evoformer at 849
+  residues that one probe held ~13 GB of GPU memory, and before the MSA attentions were on the
+  flash kernel it alone was enough to OOM-kill the build. Declare them to skip it; a chunk of
+  `NamedTuple`-in/`NamedTuple`-out blocks usually returns its input keys. (default: `nothing`)
+- `verify_outputs`: with `outputs` declared, run the probe anyway and assert the declaration.
+  (default: `false`)
+- `active`, `in_key`, `out_key`, `diff_params`, `compile_options`: as in
+  [`CompiledHLOModule`](@ref).
 
 # Parameter and state layout
 With `shared_ps = false` (the default), `ps` and `st` must share one key structure: the container at
@@ -76,18 +85,57 @@ struct CompiledHLOStack{L,DK,OK,CK,M,SH<:StaticBool,DP<:StaticBool,PP,PK,F,V,Z} 
     ct_zeros::Z
 end
 
-function CompiledHLOStack(layer, inputs::NamedTuple, ps, st, ct::NamedTuple;
+"""
+    CompiledHLOStack(stack::BioFoldCore.LayerStack, inputs, ps, st, ct; chunk_size=1, kwargs...)
+
+Compile a model's own **full** `LayerStack`: the chunk is `chunk_stack(stack, chunk_size)` (`M` copies
+of the stack's `block_1`), `depth` is `length(stack)`, and `outputs` defaults to the stack's declared
+`stack_outputs`, so the probe forward never runs. Every other keyword is as in the method above.
+
+Unlike that method, `stack` is the whole stack, not one chunk: this is the form every model's build
+uses, and it replaces building the chunk layer by hand at each call site. It requires identical
+blocks (`chunk_stack` throws otherwise) and is always untied — a weight-tied replay takes the plain
+block through the method above with `shared_ps = true`.
+"""
+function CompiledHLOStack(stack::BioFoldCore.LayerStack, inputs, ps, st, ct;
+    chunk_size::Int=1,
+    outputs::Union{Nothing,Tuple{Vararg{Symbol}}}=BioFoldCore.stack_outputs(stack),
+    kwargs...)
+    haskey(kwargs, :depth) && throw(ArgumentError(
+        "`depth` is `length(stack)` for a LayerStack; pass the full stack instead"))
+    get(kwargs, :shared_ps, false) in (true, static(true)) && throw(ArgumentError(
+        "a LayerStack is untied; for weight-tied replay pass the plain block with shared_ps=true"))
+    return _compiled_hlo_stack(BioFoldCore.chunk_stack(stack, chunk_size), inputs, ps, st, ct;
+        depth=length(stack), chunk_size, outputs, kwargs...)
+end
+
+CompiledHLOStack(layer_, inputs, ps, st, ct; kwargs...) =
+    _compiled_hlo_stack(layer_, inputs, ps, st, ct; kwargs...)
+
+function _compiled_hlo_stack(layer_, inputs, ps, st, ct;
     depth::Int,
     chunk_size::Int=1,
     active::Union{Nothing,Tuple{Vararg{Symbol}}}=nothing,
+    in_key::Union{Nothing,Symbol}=nothing,
+    out_key::Union{Nothing,Symbol}=nothing,
     ps_path::Tuple{Vararg{Symbol}}=(:blocks,),
     ps_key=i -> Symbol("block_", i),
     shared_ps::Union{Bool,StaticBool}=false,
     diff_params::Union{Bool,StaticBool}=true,
     checkpoint::Int=1,
     compile_backward::Bool=true,
-    compile_options=Reactant.CompileOptions())
+    compile_options=Reactant.CompileOptions(),
+    outputs::Union{Nothing,Tuple{Vararg{Symbol}}}=nothing,
+    verify_outputs::Bool=false)
 
+    # See `CompiledHLOModule` — array I/O is the same façade over the same NamedTuple core. The
+    # inter-chunk carry stays a NamedTuple either way; only this constructor and `forward` see the
+    # array form.
+    inputs isa AbstractArray && (in_key = _ARRAY_KEY)
+    ct isa AbstractArray && (out_key = _ARRAY_KEY)
+    inputs, ct = _wrap_io(inputs), _wrap_io(ct)
+
+    layer = _adapt(layer_, in_key, out_key)
     depth >= 1 || throw(ArgumentError("depth must be >= 1, got $depth"))
     chunk_size >= 1 || throw(ArgumentError("chunk_size must be >= 1, got $chunk_size"))
     depth % chunk_size == 0 || throw(ArgumentError(
@@ -138,8 +186,16 @@ function CompiledHLOStack(layer, inputs::NamedTuple, ps, st, ct::NamedTuple;
           (@compile compile_options = compile_options _vjp_fn(dp, layer, x, c, ps1, st1, ct)) :
           nothing
 
-    ok = keys(first(fwd(layer, x, c, ps1, st1)))
-    zs = map(zero, ct)
+    ok = if outputs === nothing || verify_outputs
+        probed = keys(first(fwd(layer, _undonated(x), _undonated(c), ps1, st1)))
+        outputs === nothing || Set(outputs) == Set(probed) || throw(ArgumentError(
+            "declared outputs $(outputs) do not match what $(_layer_name(layer)) produces: " *
+            "$(probed)"))
+        probed
+    else
+        outputs
+    end
+    zs = _ct_zeros_if(compile_backward, ct)
 
     return CompiledHLOStack{typeof(layer),dk,ok,keys(ct),chunk_size,typeof(sh),typeof(dp),
         typeof(ps_path),typeof(ps_key),typeof(fwd),typeof(vjp),typeof(zs)}(
@@ -152,11 +208,11 @@ _slice_proto(::False, path, key, whole, M) = _chunk_slice(path, key, whole, 1, M
 active_keys(::CompiledHLOStack{L,DK}) where {L,DK} = DK
 output_keys(::CompiledHLOStack{L,DK,OK}) where {L,DK,OK} = OK
 ct_keys(::CompiledHLOStack{L,DK,OK,CK}) where {L,DK,OK,CK} = CK
-ct_zeros(s::CompiledHLOStack) = s.ct_zeros
+ct_zeros(s::CompiledHLOStack) = _need_ct_zeros(s, s.ct_zeros)
 chunk_size(::CompiledHLOStack{L,DK,OK,CK,M}) where {L,DK,OK,CK,M} = M
 
 Base.show(io::IO, s::CompiledHLOStack) = print(io,
-    "CompiledHLOStack(", nameof(typeof(s.layer)), "; depth=", s.depth,
+    "CompiledHLOStack(", _layer_name(s.layer), "; depth=", s.depth,
     ", chunk_size=", chunk_size(s), ", shared_ps=", s.shared_ps isa True,
     ", diff_params=", s.diff_params isa True, ", checkpoint=", s.checkpoint, ")")
 
@@ -203,15 +259,30 @@ end
 
 # ── forward ─────────────────────────────────────────────────────────────────────────────────────
 
-function forward(s::CompiledHLOStack, inputs::NamedTuple, ps, st)
-    cur, produced, st_acc = inputs, nothing, st
+function forward(s::CompiledHLOStack, inputs, ps, st)
+    cur, produced, st_acc = _wrap_io(inputs), nothing, st
+    # Chunk k-1's outputs. Produced HERE, so this loop is their only owner and may free them; it
+    # starts as `nothing` so chunk 1's inputs — the CALLER's buffers — are never candidates.
+    prev = nothing
+    dead = 0
     for k in 1:s.num_chunks
         out, stk_new = _chunk_step(s, cur, ps, st, st_acc, k)
         st_acc = _merge_st(s, st_acc, stk_new, k)
         produced = produced === nothing ? out : merge(produced, out)
         cur = merge(cur, out)
+        # Each replay leaves the previous chunk's outputs dead on the device (AlphaFold2's `m` + `z`:
+        # ~190 MB per chunk at 494 residues in Float16, ~815 MB at 849 in Float32). Free them NOW
+        # rather than leave them to Julia's GC, which never runs on its own (a dropped device array
+        # barely grows the host heap) and, forced, costs ~0.5 s per full collection.
+        # Whatever could not be freed (a non-PJRT array, a donated or aliased buffer) falls back on
+        # the old full-GC budget.
+        if prev !== nothing
+            dead += _free_replaced!(prev, out, Set{Any}())
+            _collect_forward!(dead) && (dead = 0)
+        end
+        prev = out
     end
-    return produced, st_acc
+    return _unwrap_io(output_keys(s), produced), st_acc
 end
 
 # One chunk forward. Returns the produced fields and this chunk's updated state — locally keyed
@@ -239,10 +310,11 @@ state is re-sliced from the original `st`, since chunks share no state.
 
 Returns `(; dinputs, dps)`.
 """
-function backward(s::CompiledHLOStack, inputs::NamedTuple, ps, st, ct::NamedTuple)
+function backward(s::CompiledHLOStack, inputs, ps, st, ct)
     s.vjp === nothing && throw(ArgumentError(
         "this CompiledHLOStack was built with compile_backward = false; it has no VJP thunk. " *
         "Call `compile_backward(s, inputs, ps, st, ct)` to build one."))
+    inputs, ct = _wrap_io(inputs), _wrap_io(ct)
     K, cp = s.num_chunks, s.checkpoint
     dk = active_keys(s)
     # Keys the cotangent carries between chunks (checked to be a subset of `dk` at construction),
@@ -251,21 +323,37 @@ function backward(s::CompiledHLOStack, inputs::NamedTuple, ps, st, ct::NamedTupl
     carry = ct_keys(s)
     extra = Tuple(k for k in dk if !(k in carry))
 
+    # Dead buffers are freed as the walk goes (see `_free_owned!`), never the CALLER's: `inputs` and
+    # `ct` are protected for the whole walk. What cannot be freed falls back on the GC budget.
+    protect = _buffer_set(inputs, ct)
+    dead = 0
+
     # Forward, keeping one (input, state) pair per segment. Untied, the state entry is inert —
     # chunk k always re-slices the original `st`. Tied, state THREADS across replays, so the saved
     # entry is what makes a recomputed chunk see the state its forward actually saw; without it a
     # recomputed chunk would draw different noise and the gradient would be silently wrong.
     nseg = cld(K, cp)
     saved = Vector{Any}(undef, nseg)
-    cur, st_acc = inputs, st
+    ckpt = Set{Any}()             # the checkpoints' buffers: live until their segment has been walked
+    cur, st_acc, prev = inputs, st, nothing
     for k in 1:K
-        ((k - 1) % cp == 0) && (saved[(k-1)÷cp+1] = (cur, st_acc))
+        if (k - 1) % cp == 0
+            saved[(k-1)÷cp+1] = (cur, st_acc)
+            union!(ckpt, _buffer_set(cur))
+        end
         out, stk_new = _chunk_step(s, cur, ps, st, st_acc, k)
         st_acc = _merge_st(s, st_acc, stk_new, k)
         cur = merge(cur, out)
-        _collect_device(k)
+        # Chunk k-1's outputs, once chunk k replaced them — unless they are a checkpoint.
+        prev === nothing ||
+            (dead += _free_replaced!(prev, out, union(protect, ckpt); counter=BACKWARD_FREED_BYTES))
+        prev = out
+        _collect_forward!(dead) && (dead = 0)
         _observe(:forward, k)
     end
+    # The last chunk's outputs: the reverse walk never reads them (it starts from `ct`).
+    prev === nothing || (dead += _free_owned!(prev, union(protect, ckpt)))
+    cur = prev = nothing
 
     dcarry, dextra = ct, nothing
     dps = s.diff_params isa True ? Vector{Any}(undef, K) : nothing
@@ -286,23 +374,39 @@ function backward(s::CompiledHLOStack, inputs::NamedTuple, ps, st, ct::NamedTupl
                 _observe(:recompute, k)
             end
         end
+        cur = nothing
         for k in hi:-1:lo
             ck, sk = locals[k-lo+1]
             xk, cck = _split(ck, dk)
             g = s.vjp(s.diff_params, s.layer, xk, cck, _slice_ps(s, ps, k),
                 _protect_rngs(_slice_st(s, st, sk, k)), dcarry)
-            dcarry = NamedTuple{carry}(g[2])
-            isempty(extra) || (dextra = _accumulate_nt(dextra, NamedTuple{extra}(g[2])))
+            new_dcarry = NamedTuple{carry}(g[2])
+            foreach(_sync_device, values(new_dcarry))          # the VJP is done reading its inputs
+            keep = union(protect, _buffer_set(new_dcarry))
+            # The cotangent it consumed, and its recomputed inputs (chunk `lo`'s are the checkpoint,
+            # freed after the segment).
+            dead += _free_owned!(dcarry, keep)
+            k > lo && (dead += _free_owned!(_produced(s, ck), keep))
+            dcarry = new_dcarry
+            if !isempty(extra)
+                old = dextra
+                dextra = _accumulate_nt(dextra, NamedTuple{extra}(g[2]))
+                old === nothing || (dead += _free_owned!(old, union(keep, _buffer_set(dextra))))
+            end
             dps === nothing || (dps[k] = g[4])
-            _collect_device(k)
+            locals[k-lo+1] = nothing
+            _collect_forward!(dead) && (dead = 0)
             _observe(:vjp, k)
         end
-        # This segment's recomputed inputs die here; the next segment's are about to be built.
+        # This segment's checkpoint is dead now (segment 1's is the caller's inputs: protected).
+        dead += _free_owned!(_produced(s, saved[seg][1]), union(protect, _buffer_set(dcarry)))
+        saved[seg] = nothing
         locals = nothing
-        GC.gc()
     end
 
     dinputs = isempty(extra) ? dcarry : merge(dextra, dcarry)
+    # `dinputs` mirrors what `inputs` was: an array in, an array out.
+    dinputs = _unwrap_io(active_keys(s), dinputs)
     dps === nothing && return (; dinputs, dps=nothing)
     return (; dinputs, dps=_finalize_dps(s.shared_ps, s, dps))
 end
@@ -314,20 +418,22 @@ See the [`AbstractHLOModule`](@ref) docstring of the same name for the contract.
 `ct` must be the same prototypes `s` was originally constructed with — `ps`/`st` the WHOLE stack's,
 not chunk 1's slice; the chunk-1 slice is taken here exactly as the constructor takes it.
 """
-function compile_backward(s::CompiledHLOStack, inputs::NamedTuple, ps, st, ct::NamedTuple;
+function compile_backward(s::CompiledHLOStack, inputs, ps, st, ct;
     compile_options=Reactant.CompileOptions())
 
     s.vjp === nothing || return s
-    x, c = _split(inputs, active_keys(s))
+    x, c = _split(_wrap_io(inputs), active_keys(s))
+    ct = _wrap_io(ct)
     ps1 = _slice_proto(s.shared_ps, s.ps_path, s.ps_key, ps, chunk_size(s))
     st1 = _slice_proto(s.shared_ps, s.ps_path, s.ps_key, st, chunk_size(s))
     vjp = @compile compile_options = compile_options _vjp_fn(
         s.diff_params, s.layer, x, c, ps1, st1, ct)
+    zs = s.ct_zeros === nothing ? map(zero, ct) : s.ct_zeros
     return CompiledHLOStack{typeof(s.layer),active_keys(s),output_keys(s),ct_keys(s),chunk_size(s),
         typeof(s.shared_ps),typeof(s.diff_params),typeof(s.ps_path),typeof(s.ps_key),
-        typeof(s.fwd),typeof(vjp),typeof(s.ct_zeros)}(
+        typeof(s.fwd),typeof(vjp),typeof(zs)}(
         s.layer, s.depth, s.num_chunks, s.ps_path, s.ps_key, s.shared_ps, s.diff_params,
-        s.checkpoint, s.fwd, vjp, s.ct_zeros)
+        s.checkpoint, s.fwd, vjp, zs)
 end
 
 # Tied weights: the SAME parameter is read by every replay, so its gradient is the SUM over replays
@@ -354,24 +460,118 @@ _accumulate_nt(acc::NamedTuple{K}, new::NamedTuple{K}) where {K} =
     NamedTuple{K}(map(+, values(acc), values(new)))
 
 # Device buffers are freed by finalizers, but the host heap barely grows when an 82 MiB pair tensor
-# is dropped — so Julia sees no reason to collect and a deep walk accumulates gigabytes of dead
-# device memory. Nothing in the runtime signals this; the GC has to be prodded by hand, and it has
-# to be a FULL collection; an incremental one only sweeps the young generation.
-#
-# This does NOT fully solve it, and the residue is worth knowing about before you tune `checkpoint`
-# against it. Measured on Metal at N=400, `--diff-params false`, min-available RAM:
-#   depth 4  (ckpt 2): 8.7 GB     depth 16 (ckpt 4): 6.8 GB  incremental GC every 4 blocks
-#                                 depth 16 (ckpt 4): 7.2 GB  full GC every block (+33% wall time)
-# i.e. ~100-158 MB per block still accumulates — about one pair tensor — and only ~330 MB of the
-# gap is the checkpoint tape. Something below Julia's GC (the PJRT/MLX allocator is the suspect)
-# retains it, so `checkpoint` cannot buy back what is being lost per block, and depth 64 at N=400
-# still does not fit on a 32 GB machine. Every 4 chunks is the compromise: most of the benefit,
-# a fraction of the cost.
-const GC_EVERY = Ref(4)
-_collect_device(i::Int) = (GC_EVERY[] > 0 && i % GC_EVERY[] == 0 && GC.gc(); nothing)
+# is dropped — so Julia sees no reason to collect, and a deep walk used to accumulate gigabytes of
+# dead device memory unless a full `GC.gc()` was forced (every 4 chunks, and once per segment of the
+# reverse walk). Both walks now free what they know is dead themselves (`_free_owned!`); forcing a
+# collection is only the fallback for what they cannot free (`GC_FORWARD_BYTES`). Measured on one
+# reverse walk (Boltz2 pairformer, N = 256, depth 16, checkpoint 4, Metal): 14.05 s → 9.75 s, the
+# live set between blocks 0.78 → 0.52 GB, an identical gradient. The peak barely moved (6.23 → 6.04
+# GB): at that size it is one chunk VJP's own temporaries, which no walk policy can reach.
+
+"""
+    GC_FORWARD_BYTES
+
+The FALLBACK for dead chunk buffers a `CompiledHLOStack` walk could not free itself (see
+[`_free_owned!`](@ref)): bytes it lets accumulate before forcing a full `GC.gc()`. `0` collects
+after every chunk; negative never collects. (default: 2 GiB)
+
+With PJRT arrays (the Metal and CPU clients) every dead chunk buffer is freed explicitly and this
+budget is never reached. It was the primary mechanism before, and a poor one: a fixed byte count
+holds up to 2 GiB of garbage at ANY element type — on AlphaFold2 at 494 residues it hid most of
+Float16's activation saving (peak 5.70 GB, against 3.92 GB freeing explicitly) — and every forced
+collection costs ~0.5 s against a model-sized host heap.
+"""
+const GC_FORWARD_BYTES = Ref{Int}(2 * 2^30)
+
+"""
+    FORWARD_FREED_BYTES, BACKWARD_FREED_BYTES
+
+Running totals of the device bytes `forward` / `backward(::CompiledHLOStack)` freed explicitly.
+Diagnostic only.
+"""
+const FORWARD_FREED_BYTES = Ref{Int}(0)
+const BACKWARD_FREED_BYTES = Ref{Int}(0)
+
+"""
+    _free_owned!(x, keep::Set) -> Int
+
+Free, now, the device buffers of every array in `x` (a NamedTuple, possibly nested) that are not in
+`keep`, instead of leaving them to Julia's next full GC. Returns the bytes it could NOT free, for the
+GC fallback. Counts what it frees into [`FORWARD_FREED_BYTES`](@ref) or `BACKWARD_FREED_BYTES` via
+`counter`.
+
+`finalize` runs a PJRT buffer's own finalizer (`PjRtBufferFree`) immediately, and the GC will not run
+it again; anything still pointing at the buffer afterwards reads freed memory. So the CALLER decides
+what is dead, and this only refuses what it cannot vouch for:
+- a donated array (its memory belongs to the executable that consumed it);
+- a buffer in `keep` (the caller's inputs, a checkpoint, a buffer aliased by a live output);
+- anything that is not a `ConcretePJRTArray`.
+The caller must also have synchronized whatever READS `x` (an asynchronous client may still be
+running the call that consumes it).
+"""
+function _free_owned!(x, keep::Set; counter::Base.RefValue{Int}=BACKWARD_FREED_BYTES)
+    left = 0
+    for v in (x isa NamedTuple ? values(x) : (x,))
+        v isa NamedTuple && (left += _free_owned!(v, keep; counter); continue)
+        v isa AbstractArray || continue
+        a = _unwrap_array(v)
+        bs = _owned_buffers(a)
+        if isempty(bs) || any(in(keep), bs)
+            left += _device_bytes(a)
+            continue
+        end
+        foreach(finalize, bs)
+        counter[] += _device_bytes(a)
+    end
+    return left
+end
+
+"""
+    _free_replaced!(prev::NamedTuple, out::NamedTuple, keep::Set) -> Int
+
+The replay step's case of [`_free_owned!`](@ref): free chunk k-1's outputs `prev` that chunk k's
+outputs `out` replaced. A key chunk k did not produce is still live (in `cur` and in the result) and
+is kept, as is any buffer `out` aliases. `out` is synchronized first, so chunk k has finished reading
+`prev`.
+"""
+function _free_replaced!(prev::NamedTuple, out::NamedTuple, keep::Set;
+                         counter::Base.RefValue{Int}=FORWARD_FREED_BYTES)
+    foreach(_sync_device, values(out))
+    ks = Tuple(k for k in keys(prev) if haskey(out, k))
+    return _free_owned!(NamedTuple{ks}(map(k -> prev[k], ks)), union(keep, _buffer_set(out)); counter)
+end
+
+_buffer_set(xs...) = (b = Set{Any}(); foreach(x -> _collect_buffers!(b, x), xs); b)
+_collect_buffers!(b, x::NamedTuple) = foreach(v -> _collect_buffers!(b, v), values(x))
+_collect_buffers!(b, x::Tuple) = foreach(v -> _collect_buffers!(b, v), x)
+_collect_buffers!(b, x::AbstractArray) = foreach(y -> push!(b, y), _owned_buffers(_unwrap_array(x)))
+_collect_buffers!(_, _) = nothing
+
+# The chunk-produced fields of a carry (`cur` also holds pass-through inputs such as masks, which
+# belong to the caller).
+_produced(s::CompiledHLOStack, c::NamedTuple) =
+    (ks = Tuple(k for k in keys(c) if k in output_keys(s)); NamedTuple{ks}(map(k -> c[k], ks)))
+
+_unwrap_array(a::Base.ReshapedArray) = _unwrap_array(parent(a))
+_unwrap_array(a) = a
+_owned_buffers(a::Reactant.ConcretePJRTArray) =
+    getfield(a, :donated) ? () : map(ab -> ab.buffer, getfield(a, :data))
+_owned_buffers(_) = ()
+_sync_device(a::AbstractArray) =
+    (u = _unwrap_array(a); u isa Reactant.ConcretePJRTArray && Reactant.synchronize(u); nothing)
+_sync_device(_) = nothing
+
+_collect_forward!(dead::Int) =
+    (b = GC_FORWARD_BYTES[]; b >= 0 && dead >= b) ? (GC.gc(); true) : false
+
+_device_bytes(x::AbstractArray) = isbitstype(eltype(x)) ? length(x) * sizeof(eltype(x)) : 0
+_device_bytes(x::NamedTuple) = sum(_device_bytes, values(x); init=0)
+_device_bytes(x::Tuple) = sum(_device_bytes, x; init=0)
+_device_bytes(_) = 0
 
 # Per-chunk observation hook, called as `ON_BLOCK[](phase::Symbol, k::Int)` with `phase` one of
 # `:forward`, `:recompute`, `:vjp`. Run-to-run memory comparisons at this scale are worthless — the
 # noise floor is ±0.5 GiB — so the only way to see growth is to watch it *within* one walk.
 const ON_BLOCK = Ref{Any}(nothing)
 _observe(phase::Symbol, i::Int) = (ON_BLOCK[] === nothing || ON_BLOCK[](phase, i); nothing)
+

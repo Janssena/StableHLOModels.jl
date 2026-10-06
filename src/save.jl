@@ -30,7 +30,7 @@
 #
 # Two mechanisms rather than one, deliberately. `ps` is the large numeric payload and goes to
 # safetensors because that is already this repo's weight interchange format
-# (`LuxFoldCore.read_state_dict`, `AlphaFold2.load_alphafold2_weights!`) — a checkpoint's parameters
+# (`BioFoldCore.read_state_dict`, `LuxAlphaFold2.load_alphafold2_weights!`) — a checkpoint's parameters
 # are the SAME parameters, so they stay loadable by anything that reads weights, including a native
 # non-compiled model. The layer object and `st` cannot go there: they are structs, rngs, StaticBools
 # and `nothing`s, not arrays, and `Serialization` is the only thing that round-trips them.
@@ -107,7 +107,7 @@ spec = HLOBuildSpec(AlphaFold2HLO, model, feats;  evo_chunk = 4)
 ```
 
 Only keywords the BUILD depends on belong here. How the rebuilt model is then driven —
-`num_recycles`, `early_stop_threshold`, a diffusion `seed` — is chosen per call at `forward`, so a
+`num_recycles`, `early_stop`, a diffusion `seed` — is chosen per call at `forward`, so a
 checkpoint neither records nor constrains it.
 
 `inputs` is reduced to an [`ArraySpec`](@ref) per array and kept verbatim otherwise — a checkpoint
@@ -166,7 +166,7 @@ architecture's extension therefore declares its own:
 
 ```julia
 StableHLOModels.versioned_packages(s::HLOBuildSpec{:alphafold2}) =
-    (_BASE_VERSIONED_PACKAGES..., AlphaFold2)
+    (_BASE_VERSIONED_PACKAGES..., LuxAlphaFold2)   # the module, not the model type
 ```
 
 Omitting the method is not an error, only a silent loss of the most useful warning a stale
@@ -251,9 +251,9 @@ freshly built one would rather than mid-recycle.
 
 # Example
 ```julia
-model      = AlphaFold(:model_3)
+model      = AlphaFold2(:model_3)
 ps, st     = Lux.setup(Random.Xoshiro(42), model)
-AlphaFold2.load_alphafold2_weights!(ps, :model_3)
+LuxAlphaFold2.load_alphafold2_weights!(ps, :model_3)
 
 spec = HLOBuildSpec(AlphaFold2HLO, model, feats; evo_chunk = 4)
 hlo  = build_hlo(spec, ps, st)                    # the expensive part
@@ -274,8 +274,8 @@ function save_hlo(path::AbstractString, spec::HLOBuildSpec, ps, st; force::Bool=
     ps_h = cpu(ps)
     st_h = _reset_scratch(spec, cpu(st))
 
-    flat = LuxFoldCore.flatten_params(ps_h)
-    LuxFoldCore.write_state_dict(joinpath(path, "params.safetensors"), flat)
+    flat = BioFoldCore.flatten_params(ps_h)
+    BioFoldCore.write_state_dict(joinpath(path, "params.safetensors"), flat)
     Serialization.serialize(joinpath(path, "spec.jls"), spec)
     Serialization.serialize(joinpath(path, "state.jls"), st_h)
 
@@ -379,7 +379,7 @@ are not in the file because Reactant cannot serialize them; the checkpoint's job
 rebuild need no arguments, not to make it fast. Pass `build = false` to get the weights and the spec
 back without paying for it.
 
-The returned `ps`/`st` are on `dev`, ready to hand straight to `AlphaFold2.predict` /
+The returned `ps`/`st` are on `dev`, ready to hand straight to `LuxAlphaFold2.predict` /
 [`forward`](@ref). The spec is returned too, so a caller that wants a second model at other settings
 can rebuild from it without re-reading the directory.
 
@@ -397,7 +397,7 @@ can rebuild from it without re-reading the directory.
 # Example
 ```julia
 model, ps, st = load_hlo("af2_model3_N256.hlomodel")
-out, st = AlphaFold2.predict(model, dev(feats), ps, st)
+out, st = LuxAlphaFold2.predict(model, dev(feats), ps, st)
 ```
 
 # Returns
@@ -429,8 +429,8 @@ function load_hlo(path::AbstractString; build::Bool=true, dev=Lux.reactant_devic
     # here instead of a shape mismatch several compiles later. The rng is irrelevant — every leaf is
     # overwritten — but it must be there, so it is fixed rather than arbitrary.
     ps_h, _ = Lux.setup(Random.Xoshiro(0), spec.layer)
-    LuxFoldCore.load_flat_weights!(ps_h,
-        LuxFoldCore.read_state_dict(joinpath(path, "params.safetensors")))
+    BioFoldCore.load_flat_weights!(ps_h,
+        BioFoldCore.read_state_dict(joinpath(path, "params.safetensors")))
 
     model = build ? build_hlo(spec, ps_h, st_h; dev, verbose, compile_options) : nothing
     return (; model, ps=dev(ps_h), st=dev(st_h), spec)

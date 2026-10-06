@@ -4,14 +4,11 @@
     CompiledHLOModel(; name = static(:chain), inputs = nothing, entry = module, ...)
     CompiledHLOModel(pairs::Pair{Symbol,<:AbstractHLOModule}...; name = static(:chain), inputs = nothing)
 
-An ordered, named collection of already-compiled [`AbstractHLOModule`](@ref)s, run in sequence —
-the `Lux.Chain` of this package.
+An ordered, named collection of already-compiled [`AbstractHLOModule`](@ref)s, run in sequence.
 
-`CompiledHLOModel` compiles **nothing**. Entries arrive already compiled, because an entry's
-prototype input shapes depend on the previous entry's outputs, so a compiling constructor would
-have to either run each entry forward to discover them or be handed prototypes anyway. Keeping the
-container inert also means entries are independent to build, which is what would make compiling
-them concurrently straightforward later.
+A `CompiledHLOModel` does not perform compilation: its entries arrive already compiled. Keeping the
+container inert also means entries are independent to build, and so compiling its entries concurrently 
+is straightforward.
 
 `forward(model, inputs, ps, st)` threads `inputs = merge(inputs, out)` across the entries, passing
 `ps.<name>` and `st.<name>` to the entry named `<name>`, and returns the union of what the entries
@@ -26,9 +23,12 @@ produced together with the updated state.
   parameter so `forward`/`backward` can dispatch on it. The default, `static(:chain)`, selects the
   generic sequential walk documented above. A real architecture — whose glue between entries is not
   a plain `merge` — declares its own name and its own methods; see
-  `AlphaFold2StableHLOModelsExt` (in `lib/AlphaFold2/ext/`) for the worked example. Per the repo's
+  `LuxAlphaFold2StableHLOModelsExt` (in `lib/LuxAlphaFold2/ext/`) for the worked example. Per the repo's
   StaticBool/StaticSymbol convention, this is a compile-time tag, never a runtime field to branch
   on. (default: `static(:chain)`)
+- `meta`: a NamedTuple a named model uses to remember how it was built — e.g. AlphaFold2's
+  `precision`, the folding bounds and the layer, which its [`prepare_params`](@ref) needs. Read with
+  [`hlo_precision`](@ref) / `m.meta`. (default: `(;)`, i.e. Float32)
 
 # Gradient wiring
 `backward` walks the entries in reverse, maintaining one pending cotangent per tensor name:
@@ -41,12 +41,13 @@ produced together with the updated state.
 A compiled VJP's `ct` key set is baked into its traced program, so an entry is always handed exactly
 `ct_keys(entry)`; any slot nothing contributed to is filled from `ct_zeros(entry)`.
 """
-struct CompiledHLOModel{NAME<:StaticSymbol,NAMES,E<:Tuple} <: AbstractHLOModule
+struct CompiledHLOModel{NAME<:StaticSymbol,NAMES,E<:Tuple,M<:NamedTuple} <: AbstractHLOModule
     entries::E
+    meta::M
 end
 
 function CompiledHLOModel(pairs::Pair{Symbol,<:AbstractHLOModule}...;
-    inputs=nothing, name::Union{Symbol,StaticSymbol}=static(:chain))
+    inputs=nothing, name::Union{Symbol,StaticSymbol}=static(:chain), meta::NamedTuple=(;))
 
     isempty(pairs) && throw(ArgumentError("a CompiledHLOModel needs at least one entry"))
     names = map(first, pairs)
@@ -57,11 +58,32 @@ function CompiledHLOModel(pairs::Pair{Symbol,<:AbstractHLOModule}...;
     # Only the generic walk can be checked here. A named model supplies its own glue, so "available
     # at this position" is whatever its `forward` chooses to hand the entry, which this cannot know.
     nm === static(:chain) && _validate_wiring(names, entries, inputs)
-    return CompiledHLOModel{typeof(nm),names,typeof(entries)}(entries)
+    return CompiledHLOModel{typeof(nm),names,typeof(entries),typeof(meta)}(entries, meta)
 end
 
-CompiledHLOModel(; inputs=nothing, name::Union{Symbol,StaticSymbol}=static(:chain), kw...) =
-    CompiledHLOModel((k => v for (k, v) in pairs(kw))...; inputs, name)
+CompiledHLOModel(; inputs=nothing, name::Union{Symbol,StaticSymbol}=static(:chain),
+    meta::NamedTuple=(;), kw...) =
+    CompiledHLOModel((k => v for (k, v) in pairs(kw))...; inputs, name, meta)
+
+"""
+    hlo_precision(m::CompiledHLOModel) -> Type
+
+The floating-point type the model was compiled for (`Float32` unless its builder recorded another,
+e.g. `AlphaFold2HLO(...; precision = Float16)`).
+"""
+hlo_precision(m::CompiledHLOModel) = get(m.meta, :precision, Float32)
+
+"""
+    prepare_params(m::CompiledHLOModel, ps, st; dev = Lux.reactant_device()) -> (ps_d, st_d)
+
+The parameters and state `forward`/`backward` expect, on the device: for a model compiled in reduced
+precision, the cast (and any parameter folding) its builder applied to trace it. `ps`/`st` are the
+model's ordinary (Float32, host) parameters and state. A named model whose parameters need more than
+a device transfer adds a method for its name; this fallback only transfers.
+"""
+prepare_params(m::CompiledHLOModel, ps, st; dev=Lux.reactant_device()) =
+    _prepare_params(model_name(m), m, ps, st, dev)
+_prepare_params(_, m, ps, st, dev) = (dev(ps), dev(st))
 
 """
     model_name(m::CompiledHLOModel) -> StaticSymbol
@@ -114,6 +136,18 @@ end
 function _validate_wiring(names::Tuple, entries::Tuple, inputs)
     produced = ()
     for (n, e) in zip(names, entries)
+        # A model threads its entries through a shared NamedTuple carry, merging each entry's
+        # outputs into it BY NAME. An array-mode entry has no name to merge under, so it cannot be
+        # wired — the one place plain-array I/O genuinely does not reach, and a `MethodError` deep
+        # in a `merge` is a bad way to find that out.
+        _array_keyed(output_keys(e)) && throw(ArgumentError(
+            "entry $(repr(n)) was compiled for plain-array output, which a CompiledHLOModel " *
+            "cannot wire: it merges each entry's outputs into a shared carry by name. Rebuild " *
+            "it with `out_key = :some_name` (the array form is for standalone use)."))
+        _array_keyed(active_keys(e)) && throw(ArgumentError(
+            "entry $(repr(n)) was compiled for plain-array input, which a CompiledHLOModel " *
+            "cannot wire: it feeds each entry from a shared NamedTuple carry by name. Rebuild " *
+            "it with `in_key = :some_name` (the array form is for standalone use)."))
         # An entry's seed must actually be something it produces, or the cotangent is meaningless.
         bad = Tuple(k for k in ct_keys(e) if !(k in output_keys(e)))
         isempty(bad) || throw(ArgumentError(
