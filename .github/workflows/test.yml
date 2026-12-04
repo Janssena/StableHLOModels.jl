@@ -1,0 +1,38 @@
+name: CPU tests
+
+# The `cpu` group of test/runtests.jl: Reactant's CPU client, no GPU and no Python needed (the Python
+# parity tests are the opt-in `python` group, and run from committed fixtures where possible).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    name: CPU tests (${{ matrix.os }}, Julia ${{ matrix.julia }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        julia: ['1.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: ${{ matrix.julia }}
+      - uses: julia-actions/cache@v2
+      - name: Install test dependencies
+        run: julia --project=test -e 'using Pkg; Pkg.instantiate()'
+      - name: Run the CPU tests
+        run: julia --project=test test/runtests.jl cpu
+        env:
+          JULIA_TEST_VERBOSE: 'true'
