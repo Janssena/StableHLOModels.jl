@@ -72,6 +72,6 @@ end
 end
 
 # The real-architecture round-trip — the only test of an actual `build_hlo` method and of a
-# checkpoint holding a large `ps` — now lives with the architecture it checks, in
-# `lib/LuxAlphaFold2/test/hlo/checkpoint.test.jl`. It cannot live here: this package deliberately does
-# not depend on any model.
+# checkpoint holding a large `ps` — lives with the architecture it checks (AlphaFold2, in
+# BioFold.jl's `lib/LuxAlphaFold2/test/hlo/checkpoint.test.jl`). It cannot live here: this package
+# deliberately does not depend on any model.

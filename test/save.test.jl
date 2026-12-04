@@ -7,8 +7,8 @@
 #                   reads (spec, state, params, manifest) without compiling anything.
 #   "build_hlo"     ONE small real compile, to prove the factory extension point works end to end
 #                   and that a loaded model actually runs.
-#   "alphafold2"    the full AF2 round-trip. ~8 minutes, so it is opt-in:
-#                       BIOFOLD_TEST_AF2_CHECKPOINT=1 julia --project=lib/StableHLOModels/test ...
+#   A full real-architecture round-trip (several minutes) belongs with the architecture; the
+#   AlphaFold2 one lives in BioFold.jl (`lib/LuxAlphaFold2/test/hlo/checkpoint.test.jl`).
 
 import StableHLOModels: Lux, Reactant
 import Random

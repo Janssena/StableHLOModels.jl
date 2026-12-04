@@ -6,8 +6,8 @@
 # in for.
 #
 # The vehicle is a synthetic block defined here rather than a real architecture's. That is the
-# point: this package depends on no model, so its own tests must not either. `scripts/` holds the
-# per-architecture checks.
+# point: this package depends on no model, so its own tests must not either. Per-architecture
+# checks live with the architectures.
 #
 # The oracle for the STACKED stages is plain host Enzyme — no Reactant. That is deliberate on two
 # counts. It is genuinely independent: one Reactant compile checking another shares any bug they
@@ -27,7 +27,7 @@
 #   H. active rejects a Bool input
 #   I. chunk_size M > 1    == chunk_size 1          (an M-block chunk replayed K times == depth)
 #   J. CompiledHLOModel    == the same two stacks driven by hand
-#   L. (a full BioFoldCore.LayerStack is tested in BioFoldCore, via its StableHLOModels extension)
+#   L. (a layer-stack type with its own `CompiledHLOStack` method is tested by the package defining it)
 #   M. stacked forward     frees chunk k-1's outputs once replaced; never the caller's inputs
 #   N. stacked backward    frees what it is done with; never the caller's inputs or ct, and a repeat walk agrees
 #   K. shared_ps = true    == a weight-TIED stack vs an untied one given identical parameters;
@@ -43,7 +43,7 @@ const _C = 8          # one channel count for both `s` and `z`, so the coupling 
 """
     TestBlock(c)
 
-A block with the shape every stacked architecture in this repo has: NamedTuple I/O, an `(s, z)`
+A block with the shape a stacked architecture is expected to have: NamedTuple I/O, an `(s, z)`
 carry that is shape-stable across blocks, and two Bool masks it actually consumes.
 
 `s` and `z` are genuinely COUPLED in both directions — `s` is broadcast into `z` as an outer sum,
@@ -74,7 +74,7 @@ function (b::TestBlock)(inputs::NamedTuple, ps, st)
     z2 = z .+ reshape(a, _C, N, 1, B)                               # s -> z
     s2 = s .+ c .+ reshape(sum(z2; dims=3), _C, N, B) ./ N          # z -> s
 
-    # Bool masks via `ifelse`, the repo idiom (`memory/mask_types.md`). NOTE the zero is bound
+    # Bool masks via `ifelse`: a traced mask's element type is not `Bool`. NOTE the zero is bound
     # OUTSIDE the `@.`: inside it, `zero(eltype(s2))` is itself broadcast into
     # `zero.(eltype.(s2))`, which limps along natively but fails under tracing with a `similar`
     # MethodError on a `Broadcasted{…,typeof(eltype)}`.
@@ -84,7 +84,7 @@ function (b::TestBlock)(inputs::NamedTuple, ps, st)
     s2 = @. ifelse(mr, s2, zero_T)
     z2 = @. ifelse(pr, z2, zero_T)
 
-    # The masks are threaded back out unchanged, as every real block in this repo does: a
+    # The masks are threaded back out unchanged, as a real block does: a
     # `Lux.Chain` feeds one block's output straight to the next, so anything dropped here is
     # missing from block 2 onward. Only the STACK narrows the result to `(; s, z)`.
     return merge(inputs, (; s=s2, z=z2)), merge(st, (; dense_s=st_s, dense_z=st_z))
@@ -124,6 +124,16 @@ _ref_grad(layer, s, z, mask, pair_mask, ps, st, vs, vz) = Enzyme.gradient(
 # Float32 chained through `depth` blocks lands around 1e-6; 1e-4 does not flap and is still tight
 # enough that a real error cannot hide behind it.
 const _TOL = 1.0f-4
+
+# A stand-in for a Lux model that a package would give a `compile` method: it only holds the builder.
+struct ToyModel{F}
+    build::F
+end
+function StableHLOModels.compile(t::ToyModel, inputs, ps, st; dev=Lux.reactant_device(), kw...)
+    m = t.build(; kw...)
+    ps_d, st_d = prepare_params(m, ps, st; dev)
+    return m, ps_d, st_d
+end
 
 @testset "compiled machinery" begin
     N, depth, B = 6, 4, 1
@@ -307,7 +317,7 @@ const _TOL = 1.0f-4
         ga = backward(e1, inputs, p1, t1,
                       NamedTuple{keys(ct)}(map(k -> getproperty(gb.dinputs, k), keys(ct))))
 
-        out, _ = forward(model, inputs, ps_m, st_m)
+        out, _ = model(inputs, ps_m, st_m)
         g = backward(model, inputs, ps_m, st_m, ct)
         @test _rel(out.s, o2.s) < _TOL
         @test _rel(out.z, o2.z) < _TOL
@@ -315,6 +325,54 @@ const _TOL = 1.0f-4
         @test _rel(g.dinputs.z, ga.dinputs.z) < _TOL
         @test _rel(g.dps.b.blocks.block_1.dense_s.weight,
                    gb.dps.blocks.block_1.dense_s.weight) < _TOL
+    end
+
+    @testset "O. compiled types carry no per-compile tag, and still infer" begin
+        # A Reactant `Thunk`'s type holds a tag unique to its compile. Held with that type, it made every
+        # type above it new in every session, out of reach of the JIT cache (see `CompiledProgram`).
+        tagged(T) = occursin("_reactant#", string(T))
+        rtype(::StableHLOModels.CompiledProgram{R}) where {R} = R
+        for m in (m1, ms, CompiledHLOModel(:a => ms; inputs))
+            @test !tagged(typeof(m))
+        end
+        for t in (m1.fwd, m1.vjp, ms.fwd, ms.vjp)
+            @test isconcretetype(rtype(t))
+        end
+        # The thunk is called dynamically, but its asserted return type keeps the callers inferred.
+        @test_nowarn @inferred forward(m1, inputs, p1_d, s1_d)
+        @test_nowarn @inferred backward(m1, inputs, p1_d, s1_d, ct)
+        # A stack's call site. Only its outputs come from the thunk: the chunk's state is sliced with keys built at
+        # run time (`ps_key(i)`), and `forward`'s loop starts its accumulator as `nothing`, so neither infers fully.
+        rt = Base.infer_return_type(StableHLOModels._chunk_step, map(typeof, (ms, inputs, pf_d, stf_d, stf_d, 1)))
+        @test isconcretetype(fieldtype(rt, 1))
+    end
+
+    @testset "call and compile" begin
+        half = depth ÷ 2
+        f1, f2 = TestStack(_C, half), TestStack(_C, half)
+        p1, t1 = Lux.setup(rng, f1)
+        p2, t2 = Lux.setup(rng, f2)
+        p1d, t1d, p2d, t2d = dev(p1), dev(t1), dev(p2), dev(t2)
+        build(; kw...) = CompiledHLOModel(
+            :a => CompiledHLOStack(chunk1, inputs, p1d, t1d, ct; depth=half),
+            :b => CompiledHLOStack(chunk1, inputs, p2d, t2d, ct; depth=half); inputs)
+
+        # `compile` is a generic function a package adds a method to; the parameters come back on the device
+        @test_throws MethodError compile(f1, inputs, p1, t1)
+        m, ps_d, st_d = compile(ToyModel(build), inputs, (; a=p1, b=p2), (; a=t1, b=t2); dev)
+        @test m isa CompiledHLOModel
+        @test !(ps_d.a.blocks.block_1.dense_s.weight isa Array)
+
+        # the call of a compiled model walks its entries (the Lux interface at the bottom of the layering); `forward`
+        # runs one compiled program and is not defined for a model
+        fresh() = (; s=dev(s), z=dev(z), mask=dev(mask), pair_mask=dev(pair_mask))   # a call may donate its inputs
+        o_call, _ = m(fresh(), ps_d, st_d)
+        e1, e2 = StableHLOModels.entries(m)
+        o1, _ = forward(e1, fresh(), ps_d.a, st_d.a)
+        o2, _ = forward(e2, merge(fresh(), o1), ps_d.b, st_d.b)
+        @test _rel(o_call.s, o2.s) == 0
+        @test _rel(o_call.z, o2.z) == 0
+        @test_throws MethodError forward(m, fresh(), ps_d, st_d)
     end
 
     @testset "constructor does not consume its arguments" begin
