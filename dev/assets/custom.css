@@ -1,0 +1,6 @@
+/* A larger logo in the sidebar: Documenter caps it at 6rem; the sidebar is 18rem wide with 1rem of padding each side.
+   `height` is set too, because the SVG's intrinsic size (about 5rem) is smaller than the cap. */
+#documenter .docs-sidebar .docs-logo > img {
+    height: 12rem;
+    max-height: 12rem;
+}
