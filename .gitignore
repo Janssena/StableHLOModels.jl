@@ -1,4 +1,14 @@
-Manifest.toml
 .DS_Store
-.claude
-.agent
+*.log
+docs/build/
+**/Manifest.toml
+Manifest.toml
+*.cov
+**/*.cov
+# checkpoints and exported bundles written by save_hlo / export_*
+*.hlomodel/
+# Python environments used by the `python` test group
+.venv/
+.CondaPkg/
+.pixi/
+__pycache__/
