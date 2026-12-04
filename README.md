@@ -9,7 +9,7 @@
 # StableHLOModels.jl
 
 <p align="center">
-  <img src="assets/logo.svg" alt="StableHLOModels.jl logo" width="300">
+  <img src="assets/logo.svg" alt="StableHLOModels.jl logo" width="250">
 </p>
 
 **Compile large machine learning models to StableHLO one piece at a time, then run and differentiate them from Julia.**
