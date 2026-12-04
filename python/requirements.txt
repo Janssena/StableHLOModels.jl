@@ -1,0 +1,7 @@
+# Python side of the exporters (`python/stablehlo_models_export.py`, and the `python` test group).
+# Point PythonCall at an environment with these: `JULIA_PYTHONCALL_EXE=/path/to/python`.
+torch>=2.8
+torchax>=0.0.12
+jax>=0.7
+safetensors
+numpy
