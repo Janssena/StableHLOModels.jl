@@ -1,12 +1,10 @@
-# ── the functions that actually get compiled ────────────────────────────────────────────────────
-
 # `merge(c, x)` puts the differentiable half back in place. Field order may differ from the
 # caller's NamedTuple; nothing downstream cares, access is by name. Returns `(out, st)` so the
 # caller can thread state.
 #
 # `_concrete` runs INSIDE the traced region on purpose, so it changes the compiled program's RETURN
 # TYPE rather than copying an array after the fact: the thunk then hands back plain arrays and the
-# next thunk — whose argument types are baked at trace time — accepts them. Materialising outside
+# next thunk, whose argument types are baked at trace time, accepts them. Materialising outside
 # would cost a real device copy per output per call to reach the same place. Compiled by both
 # `CompiledHLOModule` and `CompiledHLOStack`, so this one definition covers every entry.
 _fwd_fn(layer, x, c, ps, st) = ((out, stn) = layer(merge(c, x), ps, st); (_concrete(out), stn))
@@ -14,28 +12,31 @@ _fwd_fn(layer, x, c, ps, st) = ((out, stn) = layer(merge(c, x), ps, st); (_concr
 _loss_fn(layer, x, c, ps, st, ct) = _seed(first(_fwd_fn(layer, x, c, ps, st)), ct)
 
 # Two thunks rather than one branch: `diff_params` is a compile-time configuration flag, so it
-# selects the traced program by dispatch (repo convention — never `if` on a StaticBool in a
-# forward). Enzyme.gradient returns one slot per argument, `nothing` where the argument is Const,
-# so `g[2]` is always dx and `g[4]` is dps or nothing.
+# selects the traced program by dispatch. Enzyme.gradient returns one slot per argument, `nothing` 
+# where the argument is Const, so `g[2]` is always dx and `g[4]` is dps or nothing.
 _vjp_fn(::True, layer, x, c, ps, st, ct) =
     Enzyme.gradient(Reverse, _loss_fn, Const(layer), x, Const(c), ps, Const(st), Const(ct))
 _vjp_fn(::False, layer, x, c, ps, st, ct) =
     Enzyme.gradient(Reverse, _loss_fn, Const(layer), x, Const(c), Const(ps), Const(st), Const(ct))
 
-# Total seconds spent in the one prototype execution each constructor performs to learn its output
-# keys and shapes. Instrumentation only: it answers "is that run worth eliminating?" with a number.
+"""
+    PROBE_SECONDS :: Base.RefValue{Float64}
+
+Total seconds spent in the one prototype execution each [`CompiledHLOModule`](@ref) constructor performs
+to learn its output keys and shapes (skipped when `outputs` is declared). Instrumentation only: it answers
+"is that run worth eliminating?" with a number. Process-global; cleared by [`reset_compile_times!`](@ref).
+Public, not exported.
+"""
 const PROBE_SECONDS = Ref(0.0)
 
 """
     COMPILE_TIMES :: Vector{Pair{Symbol,Float64}}
 
-Per-entry compile seconds from the most recent architecture build, in build order. The factories
-that fill it (`AlphaFold2HLO` and its counterparts) live in the model packages' StableHLOModels
-extensions.
+Per-entry compile seconds from the most recent model build, in build order. This package never writes
+to it itself: the factories that assemble a [`CompiledHLOModel`](@ref) (which live in model packages'
+extensions) append here, so one collector serves every model. Public, not exported.
 
-The factories' `verbose` logging already prints these, but printing is not measurement: a sweep
-over configurations needs the numbers as data. Every factory's `_timed` appends here, so the same
-collector serves all three models.
+Printing timings is not measurement: a sweep over configurations needs the numbers as data.
 
 Append-only and process-global — call [`reset_compile_times!`](@ref) before a build you intend to
 read back, or a sweep will accumulate every model it has ever built.
@@ -50,8 +51,6 @@ Clear [`COMPILE_TIMES`](@ref) and `PROBE_SECONDS`, so the next build's numbers s
 reset_compile_times!() = (empty!(COMPILE_TIMES); PROBE_SECONDS[] = 0.0; nothing)
 
 record_compile_time!(name::Symbol, seconds::Real) = push!(COMPILE_TIMES, name => Float64(seconds))
-
-# ── CompiledHLOModule ───────────────────────────────────────────────────────────────────────────
 
 """
     CompiledHLOModule(layer, inputs, ps, st, ct; kwargs...)
@@ -87,9 +86,9 @@ modules in sequence, collect them in a [`CompiledHLOModel`](@ref).
   carry by NAME. (default: `nothing`)
 - `diff_params`: `StaticBool`. `true` also returns ∂/∂ps; `false` marks `ps` constant, giving a
   cheaper thunk when only input sensitivity is wanted. (default: `true`)
-- `compile_options`: passed to `@compile`. Pass `LuxTriangleAttention.chunked_compile_options()`
-  when the layer uses chunked triangle attention, or the rolled `stablehlo.while` is optimized back
-  out. (default: `Reactant.CompileOptions()`)
+- `compile_options`: passed to `@compile`. Use it when a layer's lowering needs non-default Reactant
+  options, for instance to keep a rolled `stablehlo.while` from being optimized back out.
+  (default: `Reactant.CompileOptions()`)
 - `compile_backward`: build the VJP thunk. `false` gives a forward-only module — useful for a layer
   used only at inference. Calling `backward` on such a module raises rather than returning something
   wrong. (default: `true`)
@@ -139,10 +138,8 @@ function CompiledHLOModule(layer_, inputs, ps, st, ct;
     x, c = _split(inputs, dk)
     dp = diff_params isa StaticBool ? diff_params : static(diff_params)
 
-    fwd = @compile compile_options = compile_options _fwd_fn(layer, x, c, ps, st)
-    vjp = compile_backward ?
-          (@compile compile_options = compile_options _vjp_fn(dp, layer, x, c, ps, st, ct)) :
-          nothing
+    fwd = _compile(_fwd_fn, layer, x, c, ps, st; compile_options)
+    vjp = compile_backward ? _compile(_vjp_fn, dp, layer, x, c, ps, st, ct; compile_options) : nothing
 
     # What the layer produces. `CompiledHLOModel`'s wiring validation needs the keys, and a caller
     # that declares prototype shapes rather than discovering them wants the sizes to check against.
@@ -152,14 +149,14 @@ function CompiledHLOModule(layer_, inputs, ps, st, ct;
     # KNOWS its layer's outputs declares them instead and skips that execution entirely; pass
     # `verify_outputs=true` to run the probe anyway and assert the declaration, which is how a
     # declaration should be (re)validated after a layer changes.
-    if outputs === nothing || verify_outputs
+    if isnothing(outputs) || verify_outputs
         # On COPIES: this probe is a real execution, and a real execution may donate its inputs.
         # Running it on the caller's `x`/`c` would leave `inputs` spent before the caller's first
         # `forward` — see `_undonated`.
         _t_probe = @elapsed o1 = first(fwd(layer, _undonated(x), _undonated(c), ps, st))
         PROBE_SECONDS[] += _t_probe
         ok, osz = keys(o1), map(size, o1)
-        if outputs !== nothing
+        if !isnothing(outputs)
             Set(keys(outputs)) == Set(ok) && all(getproperty(outputs, k) == getproperty(osz, k)
                                                  for k in keys(outputs)) || throw(ArgumentError(
                 "declared outputs do not match what $(_layer_name(layer)) produces:\n" *
@@ -193,11 +190,11 @@ ct_keys(::CompiledHLOModule{L,DK,OK,CK}) where {L,DK,OK,CK} = CK
 ct_zeros(m::CompiledHLOModule) = _need_ct_zeros(m, m.ct_zeros)
 
 # Zero cotangents exist only to fill a VJP seed slot, so a forward-only module does not hold them:
-# they are device buffers the size of every seeded output (~2.2 GB across AlphaFold2 at 849
-# residues), kept for the model's lifetime. `compile_backward(m, …, ct)` builds them when it adds
+# they are device buffers the size of every seeded output (gigabytes for a large
+# protein-scale model), kept for the model's lifetime. `compile_backward(m, …, ct)` builds them when it adds
 # the VJP.
 _ct_zeros_if(compile_backward::Bool, ct) = compile_backward ? map(zero, ct) : nothing
-_need_ct_zeros(m, zs) = zs === nothing ? throw(ArgumentError(
+_need_ct_zeros(m, zs) = isnothing(zs) ? throw(ArgumentError(
     "$(nameof(typeof(m))) was built with compile_backward = false and holds no zero cotangents; " *
     "call `compile_backward(m, inputs, ps, st, ct)` first.")) : zs
 
@@ -220,20 +217,21 @@ See the [`AbstractHLOModule`](@ref) docstring of the same name for the contract.
 function compile_backward(m::CompiledHLOModule, inputs, ps, st, ct;
     compile_options=Reactant.CompileOptions())
 
-    m.vjp === nothing || return m
+    isnothing(m.vjp) || return m
     x, c = _split(_wrap_io(inputs), active_keys(m))
     ct = _wrap_io(ct)
-    vjp = @compile compile_options = compile_options _vjp_fn(m.diff_params, m.layer, x, c, ps, st, ct)
-    zs = m.ct_zeros === nothing ? map(zero, ct) : m.ct_zeros
+    vjp = _compile(_vjp_fn, m.diff_params, m.layer, x, c, ps, st, ct; compile_options)
+    zs = isnothing(m.ct_zeros) ? map(zero, ct) : m.ct_zeros
     return CompiledHLOModule{typeof(m.layer),active_keys(m),output_keys(m),ct_keys(m),
         typeof(m.diff_params),typeof(m.fwd),typeof(vjp),typeof(zs),typeof(m.out_shapes)}(
         m.layer, m.diff_params, m.fwd, vjp, zs, m.out_shapes)
 end
 
 function backward(m::CompiledHLOModule, inputs, ps, st, ct)
-    m.vjp === nothing && throw(ArgumentError(
+    isnothing(m.vjp) && throw(ArgumentError(
         "this CompiledHLOModule was built with compile_backward = false; it has no VJP thunk. " *
-        "Call `compile_backward(m, inputs, ps, st, ct)` to build one."))
+        "Call `compile_backward(m, inputs, ps, st, ct)` to build one."
+    ))
     x, c = _split(_wrap_io(inputs), active_keys(m))
     g = m.vjp(m.diff_params, m.layer, x, c, ps, _protect_rngs(st), _wrap_io(ct))
     # `dinputs` mirrors what `inputs` was: an array in, an array out.

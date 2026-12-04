@@ -1,5 +1,3 @@
-# ── CompiledHLOModel ────────────────────────────────────────────────────────────────────────────
-
 """
     CompiledHLOModel(; name = static(:chain), inputs = nothing, entry = module, ...)
     CompiledHLOModel(pairs::Pair{Symbol,<:AbstractHLOModule}...; name = static(:chain), inputs = nothing)
@@ -10,7 +8,7 @@ A `CompiledHLOModel` does not perform compilation: its entries arrive already co
 container inert also means entries are independent to build, and so compiling its entries concurrently 
 is straightforward.
 
-`forward(model, inputs, ps, st)` threads `inputs = merge(inputs, out)` across the entries, passing
+`model(inputs, ps, st)` threads `inputs = merge(inputs, out)` across the entries, passing
 `ps.<name>` and `st.<name>` to the entry named `<name>`, and returns the union of what the entries
 produced together with the updated state.
 
@@ -20,14 +18,13 @@ produced together with the updated state.
   something an earlier entry produced. Cheap insurance against a wiring mistake that would otherwise
   surface as a shape error deep inside a long compile. (default: `nothing`)
 - `name`: a `Symbol` or `StaticSymbol` identifying *which* model this is, carried in the first type
-  parameter so `forward`/`backward` can dispatch on it. The default, `static(:chain)`, selects the
+  parameter so a model package's `predict`/`backward` methods can dispatch on it. The default, `static(:chain)`, selects the
   generic sequential walk documented above. A real architecture — whose glue between entries is not
-  a plain `merge` — declares its own name and its own methods; see
-  `LuxAlphaFold2StableHLOModelsExt` (in `lib/LuxAlphaFold2/ext/`) for the worked example. Per the repo's
-  StaticBool/StaticSymbol convention, this is a compile-time tag, never a runtime field to branch
-  on. (default: `static(:chain)`)
-- `meta`: a NamedTuple a named model uses to remember how it was built — e.g. AlphaFold2's
-  `precision`, the folding bounds and the layer, which its [`prepare_params`](@ref) needs. Read with
+  a plain `merge` — declares its own name and its own methods, in a package extension of the model's
+  package (the model packages of BioFold.jl are worked examples). This is a compile-time tag, never a
+  runtime field to branch on. (default: `static(:chain)`)
+- `meta`: a NamedTuple a named model uses to remember how it was built — e.g. its
+  `precision` and whatever else of the original layer it needs to rebuild its parameters, which its [`prepare_params`](@ref) needs. Read with
   [`hlo_precision`](@ref) / `m.meta`. (default: `(;)`, i.e. Float32)
 
 # Gradient wiring
@@ -69,7 +66,7 @@ CompiledHLOModel(; inputs=nothing, name::Union{Symbol,StaticSymbol}=static(:chai
     hlo_precision(m::CompiledHLOModel) -> Type
 
 The floating-point type the model was compiled for (`Float32` unless its builder recorded another,
-e.g. `AlphaFold2HLO(...; precision = Float16)`).
+e.g. a builder called with `precision = Float16`).
 """
 hlo_precision(m::CompiledHLOModel) = get(m.meta, :precision, Float32)
 
@@ -88,11 +85,23 @@ _prepare_params(_, m, ps, st, dev) = (dev(ps), dev(st))
 """
     model_name(m::CompiledHLOModel) -> StaticSymbol
 
-The architecture tag `forward`/`backward` dispatch on. `static(:chain)` for the generic walk.
+The architecture tag a model package's `predict`/`backward` methods dispatch on. `static(:chain)` for the generic walk.
 """
 model_name(::CompiledHLOModel{NAME}) where {NAME} = NAME()
 
+"""
+    entry_names(m::CompiledHLOModel) -> Tuple{Vararg{Symbol}}
+
+The names of `m`'s entries, in execution order.
+"""
 entry_names(::CompiledHLOModel{NAME,NAMES}) where {NAME,NAMES} = NAMES
+
+"""
+    entries(m::CompiledHLOModel) -> Tuple
+
+The entries of `m` (each an [`AbstractHLOModule`](@ref)), in the order of [`entry_names`](@ref). Look one
+up by name with [`entry`](@ref).
+"""
 entries(m::CompiledHLOModel) = m.entries
 
 """
@@ -103,8 +112,9 @@ compiled piece, since it drives the entries by hand rather than walking them in 
 """
 function entry(m::CompiledHLOModel, name::Symbol)
     i = findfirst(==(name), entry_names(m))
-    i === nothing && throw(ArgumentError(
-        "no entry named $(repr(name)); this model has $(entry_names(m))"))
+    isnothing(i) && throw(ArgumentError(
+        "no entry named $(repr(name)); this model has $(entry_names(m))"
+    ))
     return m.entries[i]
 end
 
@@ -153,7 +163,7 @@ function _validate_wiring(names::Tuple, entries::Tuple, inputs)
         isempty(bad) || throw(ArgumentError(
             "entry $(repr(n)) was compiled to seed $(bad), which it does not produce " *
             "(it produces $(output_keys(e))). Recompile it with a `ct` over its own outputs."))
-        if inputs !== nothing
+        if !isnothing(inputs)
             avail = (keys(inputs)..., produced...)
             missing_ = Tuple(k for k in active_keys(e) if !(k in avail))
             isempty(missing_) || throw(ArgumentError(
@@ -162,6 +172,7 @@ function _validate_wiring(names::Tuple, entries::Tuple, inputs)
         end
         produced = (produced..., output_keys(e)...)
     end
+
     return nothing
 end
 
@@ -173,26 +184,26 @@ function Base.show(io::IO, m::CompiledHLOModel)
     print(io, ")")
 end
 
-# ── forward ─────────────────────────────────────────────────────────────────────────────────────
-
-# Left unconstrained rather than pinned to `{StaticSymbol{:chain}}`: a name is additive, so a model
-# that needs only its own *factory* keeps this walk for free, and one that needs its own glue
-# defines a more specific method that wins on dispatch.
-function forward(m::CompiledHLOModel, inputs::NamedTuple, ps, st)
+# The Lux-style call of a model: the entries walked in order. Left unconstrained rather than pinned to
+# `{StaticSymbol{:chain}}`: a name is additive, so a model that needs only its own *factory* keeps this walk
+# for free, and one that needs its own glue defines a `predict` method for its name. `forward` is not defined
+# for a `CompiledHLOModel`: it runs ONE compiled program, and a model is a sequence of them.
+function (m::CompiledHLOModel)(inputs::NamedTuple, ps, st)
     names = entry_names(m)
     cur, produced = inputs, nothing
     st_new = st
     for (i, e) in enumerate(m.entries)
         n = names[i]
-        out, sn = forward(e, cur, getproperty(ps, n), getproperty(st, n))
+        # Called, not `forward`-ed: an entry may itself be a `CompiledHLOModel` (they nest), and the call
+        # is what an `AbstractHLOModule` and a model have in common (a module's call IS `forward`).
+        out, sn = e(cur, getproperty(ps, n), getproperty(st, n))
         st_new = merge(st_new, NamedTuple{(n,)}((sn,)))
-        produced = produced === nothing ? out : merge(produced, out)
+        produced = isnothing(produced) ? out : merge(produced, out)
         cur = merge(cur, out)
     end
+
     return produced, st_new
 end
-
-# ── reverse ─────────────────────────────────────────────────────────────────────────────────────
 
 """
     backward(m::CompiledHLOModel, inputs, ps, st, ct)
@@ -213,7 +224,7 @@ function backward(m::CompiledHLOModel, inputs::NamedTuple, ps, st, ct::NamedTupl
         n = names[i]
         sn_in = getproperty(st_cur, n)
         saved[i] = (cur, sn_in)
-        out, sn = forward(e, cur, getproperty(ps, n), sn_in)
+        out, sn = e(cur, getproperty(ps, n), sn_in)
         st_cur = merge(st_cur, NamedTuple{(n,)}((sn,)))
         cur = merge(cur, out)
     end

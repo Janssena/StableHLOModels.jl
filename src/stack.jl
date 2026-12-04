@@ -1,5 +1,3 @@
-# ── CompiledHLOStack ────────────────────────────────────────────────────────────────────────────
-
 """
     CompiledHLOStack(layer, inputs, ps, st, ct; depth, chunk_size=1, kwargs...)
 
@@ -8,7 +6,7 @@ An `M`-block chunk compiled once and replayed `K` times, giving a stack of depth
 This is the package's reason to exist. Two measured facts about Reactant motivate it:
 
   * **Compile time, not run time, is the binding constraint.** A single-pass compile of a whole
-    fold model does not finish; a compile of a few blocks costs seconds. Since a deep stack is the
+    deep model can fail to finish; a compile of a few blocks costs seconds. Since a deep stack is the
     *same* block repeated, one compiled chunk serves every layer of it.
   * **Reverse mode is memory-bound.** A single-pass VJP over a deep stack keeps every block's
     activations live. Crossing the chunk boundary by hand — replaying a per-chunk VJP thunk
@@ -16,7 +14,7 @@ This is the package's reason to exist. Two measured facts about Reactant motivat
     chunk, at the cost of storing (or recomputing) the chunk inputs.
 
 # Arguments
-- `layer`: **one `M`-block chunk**, already built — e.g. `PairformerModule(M)`, not the full stack
+- `layer`: **one `M`-block chunk**, already built — e.g. a container layer holding `M` blocks, not the full stack
   and not a single block. `M` must equal `chunk_size`.
 - `inputs`, `ps`, `st`, `ct`: prototypes as in [`CompiledHLOModule`](@ref), except that `ps` and
   `st` are the **whole stack's**, from which each chunk's slice is re-keyed (see below).
@@ -29,22 +27,21 @@ This is the package's reason to exist. Two measured facts about Reactant motivat
 - `ps_key`: block index → field name in that container. (default: `i -> Symbol("block_", i)`)
 - `shared_ps`: `StaticBool`. `true` means the blocks are **weight-tied** — every replay is handed
   the same `ps`, `layer` is the plain block (not a container), and `ps_path`/`ps_key` are unused.
-  AlphaFold2's structure module is the motivating case: all eight of its blocks read one `ps.fold`.
-  Two consequences follow, both handled here: `st` **threads** from replay to replay (the SM threads
-  `st_fold`), and `dps` is the **sum** over replays rather than one gradient per block. (default:
+  A folding module whose iterations all read one parameter set is the motivating case.
+  Two consequences follow, both handled here: `st` **threads** from replay to replay, and `dps` is the **sum** over replays rather than one gradient per block. (default:
   `false`)
 - `checkpoint`: store every `checkpoint`-th **chunk** input and recompute the rest during the
   backward walk. `1` stores all of them. (default: `1`)
 - `compile_backward`: build the VJP thunk. `false` gives a forward-only stack — useful for a stack
   used only at inference, and the only way to skip a chunk's VJP compile when that compile itself
   is prohibitively expensive (a chunked, rolled attention layer's reverse pass can hang rather than
-  just being slow — see `memory/lta_chunked_reverse_hangs.md`). Calling `backward` on such a stack
+  just being slow). Calling `backward` on such a stack
   raises rather than returning something wrong. (default: `true`)
 - `outputs`: the output KEYS one chunk produces, declared. Left `nothing`, they are discovered by
   EXECUTING the compiled chunk once at construction — a real forward of a whole block at full
-  size, whose intermediates then sit on the device until a GC: for AlphaFold2's evoformer at 849
-  residues that one probe held ~13 GB of GPU memory, and before the MSA attentions were on the
-  flash kernel it alone was enough to OOM-kill the build. Declare them to skip it; a chunk of
+  size, whose intermediates then sit on the device until a GC: for a large pair-representation
+  block at a few hundred tokens that one probe held ~13 GB of GPU memory, enough on its own to
+  OOM-kill a build. Declare them to skip it; a chunk of
   `NamedTuple`-in/`NamedTuple`-out blocks usually returns its input keys. (default: `nothing`)
 - `verify_outputs`: with `outputs` declared, run the probe anyway and assert the declaration.
   (default: `false`)
@@ -93,7 +90,7 @@ CompiledHLOStack(layer_, inputs, ps, st, ct; kwargs...) =
 
 The plain-layer constructor behind `CompiledHLOStack(chunk_layer, …)`, with the same keywords. It is a
 separate, non-extensible function so that an extension adding a `CompiledHLOStack` method for its own
-stack type (e.g. `BioFoldCore.LayerStack`, whose `chunk_stack` returns another `LayerStack`) can build
+stack type (one whose chunking returns another instance of that stack type) can build
 the chunk and then hand it here without dispatching back into itself. Not exported.
 """
 function compiled_hlo_stack(layer_, inputs, ps, st, ct;
@@ -112,7 +109,7 @@ function compiled_hlo_stack(layer_, inputs, ps, st, ct;
     outputs::Union{Nothing,Tuple{Vararg{Symbol}}}=nothing,
     verify_outputs::Bool=false)
 
-    # See `CompiledHLOModule` — array I/O is the same façade over the same NamedTuple core. The
+    # See `CompiledHLOModule`: array I/O is the same over the same NamedTuple core. The
     # inter-chunk carry stays a NamedTuple either way; only this constructor and `forward` see the
     # array form.
     inputs isa AbstractArray && (in_key = _ARRAY_KEY)
@@ -128,7 +125,9 @@ function compiled_hlo_stack(layer_, inputs, ps, st, ct;
 
     dk = _resolve_active(inputs, active)
     isempty(dk) && throw(ArgumentError(
-        "no float-valued arrays in `inputs`; nothing to differentiate with respect to"))
+        "no float-valued arrays in `inputs`; nothing to differentiate with respect to"
+    ))
+
     # A stacked reverse seeds only the *final* output; every intermediate chunk is seeded purely by
     # the cotangent flowing back from its successor. That is only well defined if each seeded output
     # is also a carried input, which is exactly what the Stack convention gives (`s`, `z`, `m`, …).
@@ -136,7 +135,8 @@ function compiled_hlo_stack(layer_, inputs, ps, st, ct;
     isempty(loose) || throw(ArgumentError(
         "every key of `ct` must also be a differentiable input key so the cotangent can be " *
         "carried between chunks; $(loose) is not. Use a CompiledHLOModule, or seed only the " *
-        "carried outputs."))
+        "carried outputs."
+    ))
 
     x, c = _split(inputs, dk)
     dp = diff_params isa StaticBool ? diff_params : static(diff_params)
@@ -146,35 +146,38 @@ function compiled_hlo_stack(layer_, inputs, ps, st, ct;
 
     # With `shared_ps`, `ps` is handed to every replay untouched, so there is no key layout to check
     # and `layer` is the plain (weight-tied) block. Otherwise `layer` must be the M-block CONTAINER
-    # (e.g. `PairformerModule(M)`), not a bare block — even at M = 1: each chunk's slice arrives
+    # (e.g. a container holding `M` blocks), not a bare block, even at M = 1: each chunk's slice arrives
     # nested at `ps_path`, which a bare block rejects with a confusing FieldError inside the trace.
     sh isa False && let g = _getpath(ps, ps_path)
         for i in 1:depth
             haskey(g, ps_key(i)) || throw(ArgumentError(
                 "ps$(isempty(ps_path) ? "" : "." * join(ps_path, ".")) has no field " *
                 "$(repr(ps_key(i))); expected blocks keyed $(repr(ps_key(1))) … " *
-                "$(repr(ps_key(depth))). Available: $(keys(g))."))
+                "$(repr(ps_key(depth))). Available: $(keys(g))."
+            ))
         end
         gs = _getpath(st, ps_path)
         keys(gs) == keys(g) || throw(ArgumentError(
             "ps and st must share one key structure at $(ps_path); ps has $(keys(g)), " *
-            "st has $(keys(gs))."))
+            "st has $(keys(gs))."
+        ))
     end
 
     # Chunk 1's slice serves as the compile prototype; every other chunk has the same shapes.
     ps1 = _slice_proto(sh, ps_path, ps_key, ps, chunk_size)
     st1 = _slice_proto(sh, ps_path, ps_key, st, chunk_size)
 
-    fwd = @compile compile_options = compile_options _fwd_fn(layer, x, c, ps1, st1)
+    fwd = _compile(_fwd_fn, layer, x, c, ps1, st1; compile_options)
     vjp = compile_backward ?
-          (@compile compile_options = compile_options _vjp_fn(dp, layer, x, c, ps1, st1, ct)) :
+          _compile(_vjp_fn, dp, layer, x, c, ps1, st1, ct; compile_options) :
           nothing
 
-    ok = if outputs === nothing || verify_outputs
+    ok = if isnothing(outputs) || verify_outputs
         probed = keys(first(fwd(layer, _undonated(x), _undonated(c), ps1, st1)))
-        outputs === nothing || Set(outputs) == Set(probed) || throw(ArgumentError(
+        isnothing(outputs) || Set(outputs) == Set(probed) || throw(ArgumentError(
             "declared outputs $(outputs) do not match what $(_layer_name(layer)) produces: " *
-            "$(probed)"))
+            "$(probed)"
+        ))
         probed
     else
         outputs
@@ -183,7 +186,8 @@ function compiled_hlo_stack(layer_, inputs, ps, st, ct;
 
     return CompiledHLOStack{typeof(layer),dk,ok,keys(ct),chunk_size,typeof(sh),typeof(dp),
         typeof(ps_path),typeof(ps_key),typeof(fwd),typeof(vjp),typeof(zs)}(
-        layer, depth, K, ps_path, ps_key, sh, dp, checkpoint, fwd, vjp, zs)
+        layer, depth, K, ps_path, ps_key, sh, dp, checkpoint, fwd, vjp, zs
+    )
 end
 
 _slice_proto(::True, _, _, whole, _) = whole
@@ -193,14 +197,19 @@ active_keys(::CompiledHLOStack{L,DK}) where {L,DK} = DK
 output_keys(::CompiledHLOStack{L,DK,OK}) where {L,DK,OK} = OK
 ct_keys(::CompiledHLOStack{L,DK,OK,CK}) where {L,DK,OK,CK} = CK
 ct_zeros(s::CompiledHLOStack) = _need_ct_zeros(s, s.ct_zeros)
+
+"""
+    chunk_size(s::CompiledHLOStack) -> Int
+
+The number of blocks `M` compiled together as one chunk; the stack's depth is `M` times the number of replays.
+"""
 chunk_size(::CompiledHLOStack{L,DK,OK,CK,M}) where {L,DK,OK,CK,M} = M
 
 Base.show(io::IO, s::CompiledHLOStack) = print(io,
     "CompiledHLOStack(", _layer_name(s.layer), "; depth=", s.depth,
     ", chunk_size=", chunk_size(s), ", shared_ps=", s.shared_ps isa True,
-    ", diff_params=", s.diff_params isa True, ", checkpoint=", s.checkpoint, ")")
-
-# ── chunk ↔ global key remapping ────────────────────────────────────────────────────────────────
+    ", diff_params=", s.diff_params isa True, ", checkpoint=", s.checkpoint, ")"
+)
 
 # Global blocks (k-1)M+1 … kM, re-keyed onto the chunk's own local block_1 … block_M and nested
 # back at `path` so the chunk layer sees the layout it was built with.
@@ -213,7 +222,7 @@ _chunk_slice(s::CompiledHLOStack, whole, k::Int) =
     _chunk_slice(s.ps_path, s.ps_key, whole, k, chunk_size(s))
 
 # Which parameters chunk `k` runs with. Dispatched on the flag rather than branched on, per the
-# repo's StaticBool convention: shared weights hand every replay the same `ps`.
+# StaticBool convention: shared weights hand every replay the same `ps`.
 _slice_ps(s::CompiledHLOStack, ps, k::Int) = _slice_ps(s.shared_ps, s, ps, k)
 _slice_ps(::True, _, ps, _) = ps
 _slice_ps(::False, s, ps, k) = _chunk_slice(s, ps, k)
@@ -252,15 +261,16 @@ function forward(s::CompiledHLOStack, inputs, ps, st)
     for k in 1:s.num_chunks
         out, stk_new = _chunk_step(s, cur, ps, st, st_acc, k)
         st_acc = _merge_st(s, st_acc, stk_new, k)
-        produced = produced === nothing ? out : merge(produced, out)
+        produced = isnothing(produced) ? out : merge(produced, out)
         cur = merge(cur, out)
-        # Each replay leaves the previous chunk's outputs dead on the device (AlphaFold2's `m` + `z`:
-        # ~190 MB per chunk at 494 residues in Float16, ~815 MB at 849 in Float32). Free them NOW
+        # Each replay leaves the previous chunk's outputs dead on the device (measured on a
+        # pair-representation model: ~190 MB per chunk in Float16 at 494 tokens, ~815 MB in
+        # Float32 at 849). Free them NOW
         # rather than leave them to Julia's GC, which never runs on its own (a dropped device array
         # barely grows the host heap) and, forced, costs ~0.5 s per full collection.
         # Whatever could not be freed (a non-PJRT array, a donated or aliased buffer) falls back on
         # the old full-GC budget.
-        if prev !== nothing
+        if !isnothing(prev)
             dead += _free_replaced!(prev, out, Set{Any}())
             _collect_forward!(dead) && (dead = 0)
         end
@@ -277,12 +287,10 @@ function _chunk_step(s::CompiledHLOStack, cur::NamedTuple, ps, st, st_acc, k::In
     stk = _protect_rngs(_slice_st(s, st, st_acc, k))
     out, stk_new = s.fwd(s.layer, x, c, _slice_ps(s, ps, k), stk)
     # Reconciling keeps the state this forward RETURNS structurally identical to the state it was
-    # given — required when it threads (tied weights), and worth it untied so the whole forward
+    # given -> required when it threads (tied weights), and worth it untied so the whole forward
     # stays re-callable with its own output, which a recycling loop wants.
     return out, _reconcile_state(stk, stk_new)
 end
-
-# ── reverse ─────────────────────────────────────────────────────────────────────────────────────
 
 """
     backward(s::CompiledHLOStack, inputs, ps, st, ct)
@@ -295,9 +303,10 @@ state is re-sliced from the original `st`, since chunks share no state.
 Returns `(; dinputs, dps)`.
 """
 function backward(s::CompiledHLOStack, inputs, ps, st, ct)
-    s.vjp === nothing && throw(ArgumentError(
+    isnothing(s.vjp) && throw(ArgumentError(
         "this CompiledHLOStack was built with compile_backward = false; it has no VJP thunk. " *
-        "Call `compile_backward(s, inputs, ps, st, ct)` to build one."))
+        "Call `compile_backward(s, inputs, ps, st, ct)` to build one."
+    ))
     inputs, ct = _wrap_io(inputs), _wrap_io(ct)
     K, cp = s.num_chunks, s.checkpoint
     dk = active_keys(s)
@@ -329,14 +338,14 @@ function backward(s::CompiledHLOStack, inputs, ps, st, ct)
         st_acc = _merge_st(s, st_acc, stk_new, k)
         cur = merge(cur, out)
         # Chunk k-1's outputs, once chunk k replaced them — unless they are a checkpoint.
-        prev === nothing ||
+        isnothing(prev) ||
             (dead += _free_replaced!(prev, out, union(protect, ckpt); counter=BACKWARD_FREED_BYTES))
         prev = out
         _collect_forward!(dead) && (dead = 0)
         _observe(:forward, k)
     end
     # The last chunk's outputs: the reverse walk never reads them (it starts from `ct`).
-    prev === nothing || (dead += _free_owned!(prev, union(protect, ckpt)))
+    isnothing(prev) || (dead += _free_owned!(prev, union(protect, ckpt)))
     cur = prev = nothing
 
     dcarry, dextra = ct, nothing
@@ -375,9 +384,9 @@ function backward(s::CompiledHLOStack, inputs, ps, st, ct)
             if !isempty(extra)
                 old = dextra
                 dextra = _accumulate_nt(dextra, NamedTuple{extra}(g[2]))
-                old === nothing || (dead += _free_owned!(old, union(keep, _buffer_set(dextra))))
+                isnothing(old) || (dead += _free_owned!(old, union(keep, _buffer_set(dextra))))
             end
-            dps === nothing || (dps[k] = g[4])
+            isnothing(dps) || (dps[k] = g[4])
             locals[k-lo+1] = nothing
             _collect_forward!(dead) && (dead = 0)
             _observe(:vjp, k)
@@ -391,7 +400,7 @@ function backward(s::CompiledHLOStack, inputs, ps, st, ct)
     dinputs = isempty(extra) ? dcarry : merge(dextra, dcarry)
     # `dinputs` mirrors what `inputs` was: an array in, an array out.
     dinputs = _unwrap_io(active_keys(s), dinputs)
-    dps === nothing && return (; dinputs, dps=nothing)
+    isnothing(dps) && return (; dinputs, dps=nothing)
     return (; dinputs, dps=_finalize_dps(s.shared_ps, s, dps))
 end
 
@@ -405,19 +414,21 @@ not chunk 1's slice; the chunk-1 slice is taken here exactly as the constructor 
 function compile_backward(s::CompiledHLOStack, inputs, ps, st, ct;
     compile_options=Reactant.CompileOptions())
 
-    s.vjp === nothing || return s
+    isnothing(s.vjp) || return s
     x, c = _split(_wrap_io(inputs), active_keys(s))
     ct = _wrap_io(ct)
     ps1 = _slice_proto(s.shared_ps, s.ps_path, s.ps_key, ps, chunk_size(s))
     st1 = _slice_proto(s.shared_ps, s.ps_path, s.ps_key, st, chunk_size(s))
-    vjp = @compile compile_options = compile_options _vjp_fn(
-        s.diff_params, s.layer, x, c, ps1, st1, ct)
-    zs = s.ct_zeros === nothing ? map(zero, ct) : s.ct_zeros
+    vjp = _compile(_vjp_fn, s.diff_params, s.layer, x, c, ps1, st1, ct; compile_options)
+    
+    zs = isnothing(s.ct_zeros) ? map(zero, ct) : s.ct_zeros
+    
     return CompiledHLOStack{typeof(s.layer),active_keys(s),output_keys(s),ct_keys(s),chunk_size(s),
         typeof(s.shared_ps),typeof(s.diff_params),typeof(s.ps_path),typeof(s.ps_key),
         typeof(s.fwd),typeof(vjp),typeof(zs)}(
         s.layer, s.depth, s.num_chunks, s.ps_path, s.ps_key, s.shared_ps, s.diff_params,
-        s.checkpoint, s.fwd, vjp, zs)
+        s.checkpoint, s.fwd, vjp, zs
+    )
 end
 
 # Tied weights: the SAME parameter is read by every replay, so its gradient is the SUM over replays
@@ -428,27 +439,30 @@ _finalize_dps(::True, _, dps) = reduce(_add_nt, dps)
 function _finalize_dps(::False, s::CompiledHLOStack, dps)
     M = chunk_size(s)
     gkeys = Tuple(s.ps_key(i) for i in 1:s.depth)
-    gvals = Tuple(getproperty(_getpath(dps[(i-1)÷M+1], s.ps_path), s.ps_key((i - 1) % M + 1))
-                  for i in 1:s.depth)
+    gvals = Tuple(
+        getproperty(_getpath(dps[(i-1)÷M+1], s.ps_path), s.ps_key((i - 1) % M + 1)) for i in 1:s.depth
+    )
     return _nest(s.ps_path, NamedTuple{gkeys}(gvals))
 end
 
 # Recursive elementwise add over the parameter tree.
-_add_nt(a::NamedTuple{K}, b::NamedTuple{K}) where {K} =
-    NamedTuple{K}(map(k -> _add_nt(getfield(a, k), getfield(b, k)), K))
+_add_nt(a::NamedTuple{K}, b::NamedTuple{K}) where {K} = NamedTuple{K}(
+    map(k -> _add_nt(getfield(a, k), getfield(b, k)), K)
+)
 _add_nt(a::Tuple, b::Tuple) = map(_add_nt, a, b)
 _add_nt(a, b) = a .+ b
 
 _accumulate_nt(::Nothing, new::NamedTuple) = new
-_accumulate_nt(acc::NamedTuple{K}, new::NamedTuple{K}) where {K} =
-    NamedTuple{K}(map(+, values(acc), values(new)))
+_accumulate_nt(acc::NamedTuple{K}, new::NamedTuple{K}) where {K} = NamedTuple{K}(
+    map(+, values(acc), values(new))
+)
 
 # Device buffers are freed by finalizers, but the host heap barely grows when an 82 MiB pair tensor
 # is dropped — so Julia sees no reason to collect, and a deep walk used to accumulate gigabytes of
 # dead device memory unless a full `GC.gc()` was forced (every 4 chunks, and once per segment of the
 # reverse walk). Both walks now free what they know is dead themselves (`_free_owned!`); forcing a
 # collection is only the fallback for what they cannot free (`GC_FORWARD_BYTES`). Measured on one
-# reverse walk (Boltz2 pairformer, N = 256, depth 16, checkpoint 4, Metal): 14.05 s → 9.75 s, the
+# reverse walk (a pairformer-style stack, N = 256, depth 16, checkpoint 4, Metal): 14.05 s → 9.75 s, the
 # live set between blocks 0.78 → 0.52 GB, an identical gradient. The peak barely moved (6.23 → 6.04
 # GB): at that size it is one chunk VJP's own temporaries, which no walk policy can reach.
 
@@ -461,7 +475,7 @@ after every chunk; negative never collects. (default: 2 GiB)
 
 With PJRT arrays (the Metal and CPU clients) every dead chunk buffer is freed explicitly and this
 budget is never reached. It was the primary mechanism before, and a poor one: a fixed byte count
-holds up to 2 GiB of garbage at ANY element type — on AlphaFold2 at 494 residues it hid most of
+holds up to 2 GiB of garbage at ANY element type — on a pair-representation model at 494 tokens it hid most of
 Float16's activation saving (peak 5.70 GB, against 3.92 GB freeing explicitly) — and every forced
 collection costs ~0.5 s against a model-sized host heap.
 """
@@ -519,9 +533,11 @@ is kept, as is any buffer `out` aliases. `out` is synchronized first, so chunk k
 `prev`.
 """
 function _free_replaced!(prev::NamedTuple, out::NamedTuple, keep::Set;
-                         counter::Base.RefValue{Int}=FORWARD_FREED_BYTES)
+    counter::Base.RefValue{Int}=FORWARD_FREED_BYTES
+)
     foreach(_sync_device, values(out))
     ks = Tuple(k for k in keys(prev) if haskey(out, k))
+
     return _free_owned!(NamedTuple{ks}(map(k -> prev[k], ks)), union(keep, _buffer_set(out)); counter)
 end
 
@@ -538,9 +554,11 @@ _produced(s::CompiledHLOStack, c::NamedTuple) =
 
 _unwrap_array(a::Base.ReshapedArray) = _unwrap_array(parent(a))
 _unwrap_array(a) = a
+
 _owned_buffers(a::Reactant.ConcretePJRTArray) =
     getfield(a, :donated) ? () : map(ab -> ab.buffer, getfield(a, :data))
 _owned_buffers(_) = ()
+
 _sync_device(a::AbstractArray) =
     (u = _unwrap_array(a); u isa Reactant.ConcretePJRTArray && Reactant.synchronize(u); nothing)
 _sync_device(_) = nothing
@@ -555,7 +573,7 @@ _device_bytes(_) = 0
 
 # Per-chunk observation hook, called as `ON_BLOCK[](phase::Symbol, k::Int)` with `phase` one of
 # `:forward`, `:recompute`, `:vjp`. Run-to-run memory comparisons at this scale are worthless — the
-# noise floor is ±0.5 GiB — so the only way to see growth is to watch it *within* one walk.
+# noise floor is ±0.5 GiB; so the only way to see growth is to watch it *within* one walk.
 const ON_BLOCK = Ref{Any}(nothing)
-_observe(phase::Symbol, i::Int) = (ON_BLOCK[] === nothing || ON_BLOCK[](phase, i); nothing)
+_observe(phase::Symbol, i::Int) = (isnothing(ON_BLOCK[]) || ON_BLOCK[](phase, i); nothing)
 

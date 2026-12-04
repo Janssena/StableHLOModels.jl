@@ -1,5 +1,3 @@
-# ── NamedTuple plumbing ─────────────────────────────────────────────────────────────────────────
-
 # Walk a path of field names into a nested NamedTuple: `_getpath(ps, (:blocks,))` → `ps.blocks`.
 _getpath(x, ::Tuple{}) = x
 _getpath(x, p::Tuple) = _getpath(getproperty(x, first(p)), Base.tail(p))
@@ -13,8 +11,9 @@ _nest(p::Tuple, v) = NamedTuple{(first(p),)}((_nest(Base.tail(p), v),))
 _setpath(_, ::Tuple{}, v) = v
 function _setpath(x::NamedTuple{K}, p::Tuple{Symbol,Vararg{Symbol}}, v) where {K}
     h = first(p)
-    return NamedTuple{K}(map(k -> k === h ? _setpath(getfield(x, k), Base.tail(p), v) :
-                                  getfield(x, k), K))
+    return NamedTuple{K}(
+        map(k -> k === h ? _setpath(getfield(x, k), Base.tail(p), v) : getfield(x, k), K)
+    )
 end
 
 # Keys of `nt` that a gradient CAN flow through. Bool masks, integer index tensors and anything
@@ -22,18 +21,20 @@ end
 # is making every caller declare it. Note this is only the *upper bound*: whether a gradient
 # SHOULD flow is a modelling choice the caller makes with `active`, because nothing about a tensor
 # says it is meant to be held fixed.
-_differentiable(nt::NamedTuple{K}) where {K} =
-    Tuple(k for k in K if getproperty(nt, k) isa AbstractArray &&
-                          eltype(getproperty(nt, k)) <: AbstractFloat)
+_differentiable(nt::NamedTuple{K}) where {K} = Tuple(
+    k for k in K if getproperty(nt, k) isa AbstractArray &&
+    eltype(getproperty(nt, k)) <: AbstractFloat
+)
 
 function _resolve_active(inputs::NamedTuple, active)
     can = _differentiable(inputs)
-    active === nothing && return can
+    isnothing(active) && return can
     for k in active
         k in keys(inputs) || throw(ArgumentError("active key $(repr(k)) is not an input"))
         k in can || throw(ArgumentError(
             "active key $(repr(k)) is a $(typeof(getproperty(inputs, k))); only float-valued " *
-            "arrays can carry a gradient"))
+            "arrays can carry a gradient"
+        ))
     end
     # Preserve `inputs` order rather than the caller's, so the traced signature is a function of
     # the model, not of how the keyword happened to be written.
@@ -52,8 +53,6 @@ end
 _accumulate(::Nothing, new) = new
 _accumulate(acc, new) = acc .+ new
 
-# ── state reconciliation ────────────────────────────────────────────────────────────────────────
-
 """
     _reconcile_state(st_in, st_out)
 
@@ -68,9 +67,9 @@ the key exists fixes this generally, without touching each layer's plumbing.
 Verified on a layer reproducing that exact asymmetry: threading the raw returned state fails,
 threading the reconciled one succeeds with the rng correctly advanced.
 """
-_reconcile_state(a::NamedTuple{K}, b::NamedTuple) where {K} =
-    NamedTuple{K}(map(k -> haskey(b, k) ? _reconcile_state(getfield(a, k), getfield(b, k)) :
-                           getfield(a, k), K))
+_reconcile_state(a::NamedTuple{K}, b::NamedTuple) where {K} = NamedTuple{K}(
+    map(k -> haskey(b, k) ? _reconcile_state(getfield(a, k), getfield(b, k)) : getfield(a, k), K)
+)
 _reconcile_state(_, b) = b
 
 # ── rng protection ──────────────────────────────────────────────────────────────────────────────
@@ -90,12 +89,9 @@ handed: the input is never modified, and the *returned* state carries the advanc
 a copy of a 2-element `UInt64` device buffer per rng.
 """
 _protect_rngs(x::AbstractRNG) = Lux.replicate(x)
-_protect_rngs(nt::NamedTuple{K}) where {K} =
-    NamedTuple{K}(map(k -> _protect_rngs(getfield(nt, k)), K))
+_protect_rngs(nt::NamedTuple{K}) where {K} = NamedTuple{K}(map(k -> _protect_rngs(getfield(nt, k)), K))
 _protect_rngs(t::Tuple) = map(_protect_rngs, t)
 _protect_rngs(x) = x
-
-# ── array construction ──────────────────────────────────────────────────────────────────────────
 
 # A zero array of the given shape, on whatever device `x` lives on — which is what lets an
 # architecture's glue build a recycling carry's initial value without knowing which side of the
@@ -116,15 +112,13 @@ _zeros_like(x::AbstractArray, dims::Integer...) = fill!(similar(x, dims...), zer
 # `client`/`device` come from `x` rather than from the process default backend: an assembly may
 # hold arrays on a client that is not the default, and a zeros buffer on the wrong client surfaces
 # as a crash at the next thunk call rather than as an error here.
-_zeros_like(x::Reactant.ConcretePJRTArray, dims::Integer...) =
-    Reactant.ConcretePJRTArray(zeros(eltype(x), dims...);
-        client=Reactant.XLA.client(x), device=Reactant.XLA.device(x))
+_zeros_like(x::Reactant.ConcretePJRTArray, dims::Integer...) = Reactant.ConcretePJRTArray(
+    zeros(eltype(x), dims...); client=Reactant.XLA.client(x), device=Reactant.XLA.device(x)
+)
 
-_zeros_like(x::Reactant.ConcreteIFRTArray, dims::Integer...) =
-    Reactant.ConcreteIFRTArray(zeros(eltype(x), dims...);
-        client=Reactant.XLA.client(x), device=Reactant.XLA.device(x))
-
-# ── crossing back from a compiled thunk ─────────────────────────────────────────────────────────
+_zeros_like(x::Reactant.ConcreteIFRTArray, dims::Integer...) = Reactant.ConcreteIFRTArray(
+    zeros(eltype(x), dims...); client=Reactant.XLA.client(x), device=Reactant.XLA.device(x)
+)
 
 """
     _concrete(x)
@@ -149,8 +143,6 @@ _concrete(x::Base.ReshapedArray) = copy(x)
 _concrete(nt::NamedTuple) = map(_concrete, nt)
 _concrete(t::Tuple) = map(_concrete, t)
 _concrete(x) = x
-
-# ── array I/O at the boundary ───────────────────────────────────────────────────────────────────
 
 """
     _KeyAdapter{IN,OUT}(layer)
@@ -219,8 +211,6 @@ _unwrap_io(keys::Tuple, nt::NamedTuple) =
     _array_keyed(keys) ? getproperty(nt, _ARRAY_KEY) : nt
 _unwrap_io(_, x) = x
 
-# ── protecting a caller's buffers from donation ─────────────────────────────────────────────────
-
 """
     _undonated(x)
 
@@ -237,14 +227,14 @@ compiled forward once to discover output shapes; without this, that probe donate
 very next `forward` on the same `inputs` reads dead memory — silently, since a donated buffer holds
 plausible garbage rather than raising.
 
-Measured, on AlphaFold2's structure module: exactly one input (`r7_0`) is clobbered per call, while
-`ps` (all 45 leaves), `ct` and the remaining inputs are untouched. An argument is at risk only when
+Measured, on one real layer (a structure module with 45 parameter leaves): exactly one input is
+clobbered per call, while `ps`, `ct` and the remaining inputs are untouched. An argument is at risk only when
 Reactant marks it donated — the traced function does not return it verbatim — AND XLA finds an
 output of matching buffer size to alias into. That is narrow, but a caller cannot predict which
 argument it will be, so the probe copies all of them.
 
 The round trip through the host is what makes the copy a NEW buffer; `dev` on an array already on
-the device hands back the same one (the same reason `AlphaFold2`'s `r7_0` is rebuilt that way).
+the device hands back the same one (the same reason a caller must rebuild a donated input from the host).
 Paid once per entry at BUILD time, against a compile measured in minutes.
 """
 _undonated(x::AbstractArray) = copy(x)

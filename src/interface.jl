@@ -1,5 +1,3 @@
-# ── the abstract interface ──────────────────────────────────────────────────────────────────────
-
 """
     AbstractHLOModule
 
@@ -14,7 +12,10 @@ Supertype for everything this package can run. The contract, in full:
     must supply exactly these, every time; [`ct_zeros`](@ref) provides the fill for any that a
     downstream module had nothing to say about.
 
-`(m::AbstractHLOModule)(inputs, ps, st)` is `forward`.
+`(m::AbstractHLOModule)(inputs, ps, st)` is `forward`: the Lux-style call, so a compiled module is used like the layer
+it was compiled from. What a whole model does ABOVE a call (host loops over entries, sampling, keyword options) is a
+`predict` method of the package that owns the model, dispatched on its `CompiledHLOModel{StaticSymbol{:name}}`;
+`forward` stays the name for running ONE compiled program.
 """
 abstract type AbstractHLOModule end
 
@@ -24,14 +25,14 @@ abstract type AbstractHLOModule end
 !!! warning "`inputs` may be consumed"
     A compiled call may **donate** its input buffers — XLA writes an output into an input's memory
     instead of allocating, and that input's contents are undefined afterwards. Reactant asks for
-    this by default, and it is wanted: it is a large part of why a fold model fits in memory at all.
+    this by default, and it is wanted: it is a large part of why a deep model fits in memory at all.
 
     The consequence is that `inputs` is not guaranteed to survive the call. **Build a fresh
-    `inputs` for every call**, as the architectures' glue does — a recycling loop already rebuilds
+    `inputs` for every call**, as a model package's glue does — a recycling loop already rebuilds
     its carry each iteration, which is why the pattern usually holds without anyone noticing.
 
-    Not every argument is at risk. Measured on AlphaFold2's structure module, exactly one input is
-    clobbered per call while `ps` (all 45 leaves), `ct` and the other inputs are untouched: an
+    Not every argument is at risk. Measured on one real layer (a structure module with 45 parameter leaves), exactly one input is
+    clobbered per call while `ps`, `ct` and the other inputs are untouched: an
     argument is only exposed when Reactant marks it donated (the traced program does not return it
     verbatim) AND XLA finds an output of matching buffer size to alias into. A caller cannot
     predict which one that will be, so the rule is per-call freshness, not per-argument care.
@@ -57,19 +58,23 @@ function forward end
 function backward end
 
 """
-    value_and_gradient(model, inputs, ps, st, ct; kwargs...) -> (; outputs, dbatch, dps)
+    value_and_gradient(model, inputs, ps, st, loss::Function; kwargs...) -> (; value, outputs, dbatch, dps)
+    value_and_gradient(model, inputs, ps, st, cotangent::NamedTuple; kwargs...) -> (; outputs, dbatch, dps)
 
 A model's outputs AND its VJP, from ONE forward pass.
 
-The pairing is the point. A gradient always needs a forward — the loss is defined against what the
-model predicts, so the predictions have to exist before anything can be differentiated — and a
-separate `gradient` entry point would run that forward anyway, just without handing it back. So this
-is the primitive, and a caller wanting only the gradient takes `.dbatch` from the result.
+`loss` is a scalar function of the model's `outputs` (a `NamedTuple`, as `forward` returns them). It is
+called after the forward and before the reverse walk, differentiated on the host
+([`loss_cotangent`](@ref)), and its cotangent seeds the compiled backward — so a loss costs one forward,
+not a `forward` to build a seed followed by the forward `value_and_gradient` runs itself. The result also
+carries the loss `value`. `cotangent` is the seed itself: a NamedTuple of output cotangents over
+[`ct_keys`](@ref), device arrays of the compiled element type. Whether an architecture accepts the
+`loss` form is architecture-specific; the `cotangent` form is always accepted.
 
 Implemented per architecture, dispatching on the model's name tag
-(`CompiledHLOModel{StaticSymbol{:alphafold3}}`, …), because what has to be cached between the
+(`CompiledHLOModel{StaticSymbol{:my_model}}`, …), because what has to be cached between the
 forward and the reverse walk is specific to how that architecture's entries are wired. It takes the
-same runtime keywords as that architecture's `forward`, and must be given the same values — a
+same runtime keywords as that architecture's `predict`, and must be given the same values — a
 gradient is only the gradient of the forward that was actually run.
 
 !!! note "What one forward does and does not buy"
@@ -105,6 +110,16 @@ Output keys the compiled VJP seeds.
 function ct_keys end
 
 """
+    seedable_keys(m) -> Tuple{Vararg{Symbol}}
+
+Output keys a cotangent can usefully be placed on, i.e. whose seed reaches the features through the
+compiled backward. Defaults to [`ct_keys`](@ref); a model whose backward walks a composite of entries
+(so that `ct_keys` of the last entry is not the whole story) overrides it. A loss that depends on an
+output outside this set is rejected by [`loss_cotangent`](@ref) instead of silently getting zero.
+"""
+seedable_keys(m) = ct_keys(m)
+
+"""
     ct_zeros(m::AbstractHLOModule) -> NamedTuple
 
 Device-resident zero cotangents over [`ct_keys`](@ref), used to fill a seed slot that nothing
@@ -123,8 +138,7 @@ constructor default), returns `m` unchanged — no recompile, no new object.
 
 This is the "upgrade a forward-only build" operation, for exactly the case a forward-only build
 exists for: compiling both directions can be prohibitively expensive, or even hang outright for
-some layers (chunked triangle attention's reverse pass is one — see
-`memory/lta_chunked_reverse_hangs.md`), so a caller builds forward-only first and calls this only
+some layers (the reverse pass of a rolled, chunked attention loop is one), so a caller builds forward-only first and calls this only
 once it actually needs a gradient.
 
 Not a true in-place upgrade: neither `CompiledHLOModule` nor `CompiledHLOStack` retains its
@@ -139,3 +153,22 @@ interface, so a type that does not support it raises the ordinary `MethodError` 
 something bespoke.
 """
 function compile_backward end
+
+"""
+    compile(model, inputs, ps, st; dev = Lux.reactant_device(), kwargs...) -> (m, ps_d, st_d)
+
+Compile `model` for inputs shaped like `inputs` and put its parameters on the device, once: `m` is the
+[`CompiledHLOModel`](@ref) and `ps_d`, `st_d` are the parameters and state it runs with
+([`prepare_params`](@ref) of `ps`, `st`), so that
+
+    m, ps_d, st_d = compile(model, inputs, ps, st)
+    out, st_d = predict(m, inputs_d, ps_d, st_d)
+
+moves nothing per call. `inputs` only provides shapes and types; a compiled model is specialised to them.
+
+A generic function: this package cannot know how to build a model it has never seen, so the package that owns a Lux
+model adds a method for its type (`compile(::MyModel, …)`) that calls the model's own builder and
+`prepare_params`. Extra keywords are the builder's (`chunk_size`, `precision`, …). Unrelated to
+`Reactant.@compile`, which compiles a function.
+"""
+function compile end
