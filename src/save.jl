@@ -1,32 +1,25 @@
 # TODO(save_hlo): checkpointing is experimental and only partially tested.
 #   * Tested: spec/manifest round-trip with `build = false` (test/save.test.jl), one tiny `Dense`
-#     compile round-trip (test/save_build.test.jl), and AlphaFold2 as the one real architecture
-#     (LuxAlphaFold2/test/hlo/checkpoint.test.jl).
-#   * Untested: round-trips of `CompiledHLOStack` / `CompiledHLOModel` in this package; AlphaFold3 and
-#     Boltz2 (they define no `HLOBuildSpec` / `build_hlo` methods yet); stability of the format across
+#     compile round-trip (test/save_build.test.jl), and one real architecture in a downstream model
+#     package's own test suite.
+#   * Untested: round-trips of `CompiledHLOStack` / `CompiledHLOModel` in this package; model packages
+#     that define no `HLOBuildSpec` / `build_hlo` methods yet; stability of the format across
 #     package versions (`Serialization` records concrete types).
-#   * A load recompiles; it is a reproducible rebuild, not a compile cache.
+#   * A checkpoint is a reproducible rebuild, not a compile cache: a load compiles unless the compile
+#     store holds the programs.
 
-# ── saving and loading ──────────────────────────────────────────────────────────────────────────
+# Saving and loading
 #
-# What CANNOT be saved, and why the format is shaped the way it is.
+# What a checkpoint does NOT hold, and why the format is shaped the way it is.
 #
-# The obvious thing to want here is to write the XLA executables out and read them back, skipping
-# the compile entirely. That is not reachable through Reactant's Julia API as of 0.2.280, and not
-# for want of a wrapper:
+# It holds no XLA executables. Persisting those is the job of the compile store (`compile_store.jl`),
+# which is separate and opt-in: its entries are tied to the exact package set, device and host CPU, and
+# are discarded by a miss when any of those changes. A checkpoint is meant to outlive that. With the
+# store enabled, the build that `load_hlo` runs goes through it like any other build.
 #
-#   * PJRT does expose `PJRT_Executable_Serialize` / `PJRT_Executable_DeserializeAndLoad`, but
-#     Reactant binds neither above the raw CAPI layer — `XLA.LoadedExecutable` has no serialize
-#     method at all.
-#   * Even with the executable bytes in hand, a `Reactant.Compiler.Thunk` is not just an executable.
-#     Its argument-unwrapping and result-wrapping code is a RuntimeGeneratedFunction body stored in
-#     a process-global `Dict` under a gensym tag baked into the thunk's TYPE
-#     (`compiler/Thunk.jl:__thunk_fwd_body_cache`). Nothing in a serialized thunk regenerates that
-#     body; it only exists as a side effect of having run `compile_xla` in this process.
-#
-# So a load necessarily recompiles. What a checkpoint can still do — and what this one does — is
-# make the recompile take **no arguments**: everything the build needed is in the file, so nothing
-# depends on the caller remembering which `evo_chunk` or which `N` the weights were paired with.
+# So a checkpoint holds what the build needs, and makes the rebuild take **no arguments**: everything is
+# in the file, so nothing depends on the caller remembering which `evo_chunk` or which `N` the weights
+# were paired with.
 #
 # The layout, a directory:
 #
@@ -38,9 +31,9 @@
 #   params.safetensors  `ps`, flattened to dot-joined leaf paths.
 #
 # Two mechanisms rather than one, deliberately. `ps` is the large numeric payload and goes to
-# safetensors because that is already this repo's weight interchange format
-# (the flat dot-joined-path layout BioFold's model packages read, e.g. `LuxAlphaFold2.load_alphafold2_weights!`) — a checkpoint's parameters
-# are the SAME parameters, so they stay loadable by anything that reads weights, including a native
+# safetensors because it is a plain, language-neutral weight interchange format (flat dot-joined
+# leaf paths, as BioFold.jl's model packages read) — a checkpoint's parameters are the SAME
+# parameters, so they stay loadable by anything that reads weights, including a native
 # non-compiled model. The layer object and `st` cannot go there: they are structs, rngs, StaticBools
 # and `nothing`s, not arrays, and `Serialization` is the only thing that round-trips them.
 #
@@ -58,11 +51,9 @@ const HLO_FORMAT_VERSION = "1"
 const _BASE_VERSIONED_PACKAGES = (StableHLOModels, Lux, Reactant)
 
 # `nothing` when the module was `include`d rather than loaded as a package — which is how
-# `scripts/af2_xla_parity.jl` and friends use this one. Not an error: an unversioned module simply
+# a script does. Not an error: an unversioned module simply
 # contributes no version to check against.
 _pkgversion(m::Module) = pkgversion(m)
-
-# ── the build spec ──────────────────────────────────────────────────────────────────────────────
 
 """
     ArraySpec(a::AbstractArray)
@@ -111,8 +102,8 @@ A spec is the call you would have written, recorded rather than made. Constructe
 factory itself, so the two lines read the same:
 
 ```julia
-hlo  = AlphaFold2HLO(model, feats, ps, st; evo_chunk = 4)
-spec = HLOBuildSpec(AlphaFold2HLO, model, feats;  evo_chunk = 4)
+hlo  = MyModelHLO(model, feats, ps, st; chunk_size = 4)
+spec = HLOBuildSpec(MyModelHLO, model, feats;  chunk_size = 4)
 ```
 
 Only keywords the BUILD depends on belong here. How the rebuilt model is then driven —
@@ -124,7 +115,7 @@ records the shapes a model was compiled FOR, never the features it was compiled 
 
 `KIND` is a `Symbol` type parameter naming the factory, which is what [`build_hlo`](@ref) dispatches
 on. Which kinds exist is not fixed here: each architecture's extension defines its own
-`HLOBuildSpec` constructor and `build_hlo` method (`:alphafold2` for `AlphaFold2HLO`, and so on),
+`HLOBuildSpec` constructor and `build_hlo` method (`:my_model` for `MyModelHLO`, and so on),
 so a kind is loadable exactly when the package that defines it is loaded.
 
 # Fields
@@ -174,8 +165,8 @@ package — and this package deliberately does not depend on one, so it cannot n
 architecture's extension therefore declares its own:
 
 ```julia
-StableHLOModels.versioned_packages(s::HLOBuildSpec{:alphafold2}) =
-    (_BASE_VERSIONED_PACKAGES..., LuxAlphaFold2)   # the module, not the model type
+StableHLOModels.versioned_packages(s::HLOBuildSpec{:my_model}) =
+    (_BASE_VERSIONED_PACKAGES..., MyModelPackage)   # the module, not the model type
 ```
 
 Omitting the method is not an error, only a silent loss of the most useful warning a stale
@@ -197,9 +188,8 @@ end
 """
     build_hlo(spec::HLOBuildSpec, ps, st; dev, verbose, compile_options) -> model
 
-Run the compile the spec describes. **This is the expensive call** — minutes, the same minutes the
-original build cost — because the executables themselves cannot be persisted (see the notes at the
-top of `save.jl`).
+Run the compile the spec describes. **This is the expensive call**: minutes for a large model, unless the
+compile store ([`enable_compile_store!`](@ref)) already holds its programs.
 
 `ps` and `st` are host-resident, as the factories want them; only their shapes and types matter
 here, their contents reach the compiled program no more than the prototype inputs do.
@@ -217,7 +207,8 @@ function build_hlo end
 build_hlo(s::HLOBuildSpec{KIND}, ps, st; kwargs...) where {KIND} = throw(ArgumentError(
     "no `build_hlo` method for a spec of kind $(repr(KIND)). Either the checkpoint was written " *
     "by a version of this package that knows a factory this one does not, or the factory's " *
-    "`build_hlo` method has not been defined."))
+    "`build_hlo` method has not been defined."
+))
 
 """
     materialize_inputs(spec) -> NamedTuple
@@ -232,11 +223,11 @@ materialize_inputs(s::HLOBuildSpec) =
 # reloaded model resume mid-recycle. Generic default: nothing is scratch.
 _reset_scratch(::HLOBuildSpec, st) = st
 
-# ── flat parameter (de)serialisation ────────────────────────────────────────────────────────────
+# flat parameter (de)serialisation
 #
 # `ps` ↔ `Dict{String,Array}` keyed by dot-joined leaf paths (`blocks.block_1.linear.weight`). The same
-# layout BioFoldCore's `flatten_params` / `load_flat_weights!` use, kept here so this package has no
-# BioFold dependency; the two are interchangeable on disk.
+# layout other Lux weight-flattening helpers use (dot-joined leaf paths in a safetensors file), kept
+# here so this package needs no dependency for it.
 
 _join(prefix, k) = isempty(prefix) ? string(k) : string(prefix, ".", k)
 
@@ -263,8 +254,6 @@ function _load_flat!(x::AbstractArray, sd, prefix)
     return
 end
 
-# ── saving ──────────────────────────────────────────────────────────────────────────────────────
-
 """
     save_hlo(path, spec::HLOBuildSpec, ps, st; force = false) -> path
 
@@ -273,13 +262,13 @@ Write a compiled model to `path` as a directory, as `spec` + `ps` + `st`.
 !!! warning "Experimental"
     Checkpointing is only partially tested; see the `TODO(save_hlo)` note at the top of `save.jl`.
 
-The XLA executables are **not** written — they cannot be, through any API Reactant exposes today
-(the reasoning is at the top of `save.jl`). What is written is everything needed for
-[`load_hlo`](@ref) to reproduce them with no arguments: the exact layer, the exact input shapes, the
-exact build keywords, and the weights. A load recompiles, and costs what the original build cost.
+The XLA executables are **not** written; keeping those between sessions is what the compile store
+([`enable_compile_store!`](@ref)) is for. What is written is everything needed for [`load_hlo`](@ref) to
+rebuild them with no arguments: the exact layer, the exact input shapes, the exact build keywords, and the
+weights.
 
 `ps` and `st` may live on any device; both are brought back to the host here. `st` additionally has
-its per-run scratch reset (for AlphaFold2, `st.recycling_state`), so a loaded model starts where a
+its per-run scratch reset (for example a recycling state), so a loaded model starts where a
 freshly built one would rather than mid-recycle.
 
 # Arguments
@@ -294,13 +283,12 @@ freshly built one would rather than mid-recycle.
 
 # Example
 ```julia
-model      = AlphaFold2(:model_3)
-ps, st     = Lux.setup(Random.Xoshiro(42), model)
-LuxAlphaFold2.load_alphafold2_weights!(ps, :model_3)
+model  = MyModel(config)
+ps, st = Lux.setup(Random.Xoshiro(42), model)
 
-spec = HLOBuildSpec(AlphaFold2HLO, model, feats; evo_chunk = 4)
+spec = HLOBuildSpec(MyModelHLO, model, feats; chunk_size = 4)
 hlo  = build_hlo(spec, ps, st)                    # the expensive part
-save_hlo("af2_model3_N256.hlomodel", spec, ps, st)
+save_hlo("my_model.hlomodel", spec, ps, st)
 ```
 """
 function save_hlo(path::AbstractString, spec::HLOBuildSpec, ps, st; force::Bool=false)
@@ -333,8 +321,8 @@ Convenience form that builds the [`HLOBuildSpec`](@ref) from the same arguments 
 for the common case of saving a model that was just constructed:
 
 ```julia
-hlo = AlphaFold2HLO(model, feats, ps, st; evo_chunk = 4)
-save_hlo("af2.hlomodel", AlphaFold2HLO, model, feats, ps, st; evo_chunk = 4)
+hlo = MyModelHLO(model, feats, ps, st; chunk_size = 4)
+save_hlo("my_model.hlomodel", MyModelHLO, model, feats, ps, st; chunk_size = 4)
 ```
 
 The keywords have to be repeated because a built model does not retain them — a `CompiledHLOModel`
@@ -342,11 +330,10 @@ holds compiled thunks, not the recipe that produced them. Construct the spec ONC
 it to both the factory and `save_hlo` (as in the [`save_hlo`](@ref) example above) if that
 duplication matters.
 """
-save_hlo(path::AbstractString, factory, layer, inputs::NamedTuple, ps, st;
-    force::Bool=false, kwargs...) =
+save_hlo(path::AbstractString, factory, layer, inputs::NamedTuple, ps, st; force::Bool=false, kwargs...) =
     save_hlo(path, HLOBuildSpec(factory, layer, inputs; kwargs...), ps, st; force)
 
-# The manifest is documentation, not data — `spec.jls` is what a load actually reads. So a keyword
+# The manifest is documentation, not data; `spec.jls` is what a load actually reads. So a keyword
 # TOML has no type for (a `Symbol`, a `StaticBool`, a config struct) is rendered as its string form
 # rather than being allowed to abort the save over a field nothing will parse back.
 _tomlable(v::Union{Integer,AbstractFloat,Bool,AbstractString}) = v
@@ -360,8 +347,9 @@ function _manifest(spec::HLOBuildSpec, flat::AbstractDict)
     for k in keys(spec.inputs)
         v = getproperty(spec.inputs, k)
         inputs[string(k)] = v isa ArraySpec ?
-                            Dict("size" => collect(size(v)), "eltype" => string(eltype(v))) :
-                            Dict("value" => string(v))
+            Dict("size" => collect(size(v)), "eltype" => string(eltype(v))) :
+            Dict("value" => string(v)
+        )
     end
 
     return Dict(
@@ -371,15 +359,13 @@ function _manifest(spec::HLOBuildSpec, flat::AbstractDict)
         "layer" => string(nameof(typeof(spec.layer))),
         "julia_version" => string(VERSION),
         "packages" => Dict(string(nameof(m)) => string(_pkgversion(m))
-                           for m in versioned_packages(spec) if _pkgversion(m) !== nothing),
+            for m in versioned_packages(spec) if !isnothing(_pkgversion(m))),
         "inputs" => inputs,
         "build_kwargs" => Dict(string(k) => _tomlable(getproperty(spec.build_kwargs, k))
-                               for k in keys(spec.build_kwargs)),
+            for k in keys(spec.build_kwargs)),
         "params" => Dict("tensors" => length(flat), "count" => nparam, "bytes" => nbytes),
     )
 end
-
-# ── loading ─────────────────────────────────────────────────────────────────────────────────────
 
 """
     load_hlo_manifest(path) -> Dict
@@ -415,17 +401,17 @@ end
     load_hlo(path; build = true, dev = Lux.reactant_device(), verbose = true,
              compile_options = Reactant.CompileOptions()) -> (; model, ps, st, spec)
 
-Load a checkpoint written by [`save_hlo`](@ref) and recompile it.
+Load a checkpoint written by [`save_hlo`](@ref) and rebuild its model.
 
 !!! warning "Experimental"
     Checkpointing is only partially tested; see the `TODO(save_hlo)` note at the top of `save.jl`.
 
-**This recompiles from scratch**, and takes as long as the original build did. The XLA executables
-are not in the file because Reactant cannot serialize them; the checkpoint's job is to make the
-rebuild need no arguments, not to make it fast. Pass `build = false` to get the weights and the spec
-back without paying for it.
+**The checkpoint holds no executables**, so the model is built again, and that takes as long as the original
+build did. With the compile store enabled ([`enable_compile_store!`](@ref)), the build loads the programs the
+store holds instead of compiling them. Pass `build = false` to get the weights and the spec back without
+building.
 
-The returned `ps`/`st` are on `dev`, ready to hand straight to `LuxAlphaFold2.predict` /
+The returned `ps`/`st` are on `dev`, ready to hand straight to the model package's `predict` /
 [`forward`](@ref). The spec is returned too, so a caller that wants a second model at other settings
 can rebuild from it without re-reading the directory.
 
@@ -435,15 +421,15 @@ can rebuild from it without re-reading the directory.
 - `verbose`: per-entry compile progress. (default: `true`)
 - `compile_options`: passed to every entry's `@compile`. **Not stored in the checkpoint** — it holds
   live Reactant configuration objects, and a stale serialized copy of a compiler setting is a
-  particularly bad thing to resurrect silently. This matters for exactly one case: a model whose
-  triangle attention was built with `tri_att_chunk_size` MUST be rebuilt with
-  `LuxTriangleAttention.chunked_compile_options()`, or the rolled chunk loop is optimised away and
-  the memory bound is lost without any error. (default: `Reactant.CompileOptions()`)
+  particularly bad thing to resurrect silently. A model that was built with non-default options (for
+  instance to keep a rolled `stablehlo.while` chunk loop from being optimised away) MUST be rebuilt
+  with the same ones, or the memory bound is lost without any error.
+  (default: `Reactant.CompileOptions()`)
 
 # Example
 ```julia
-model, ps, st = load_hlo("af2_model3_N256.hlomodel")
-out, st = LuxAlphaFold2.predict(model, dev(feats), ps, st)
+model, ps, st = load_hlo("my_model.hlomodel")
+out, st = predict(model, dev(feats), ps, st)       # `predict` belongs to the model package
 ```
 
 # Returns
@@ -496,9 +482,9 @@ function _warn_versions(manifest::AbstractDict, path, spec::HLOBuildSpec)
     stored = get(manifest, "packages", Dict{String,Any}())
     for m in versioned_packages(spec)
         v = _pkgversion(m)
-        v === nothing && continue
+        isnothing(v) && continue
         was, now = get(stored, string(nameof(m)), nothing), string(v)
-        was === nothing || was == now ||
+        isnothing(was) || was == now ||
             @warn "checkpoint was written against a different $(nameof(m))" path was now
     end
     return nothing
@@ -514,5 +500,6 @@ function _rethrow_stale(e, path, file)
         differ, the checkpoint has to be rebuilt from weights by the code that wrote it.
 
         The underlying failure was:
-        $(sprint(showerror, e))"""))
+        $(sprint(showerror, e))"""
+    ))
 end
