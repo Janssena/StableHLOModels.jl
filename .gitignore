@@ -3,6 +3,7 @@
 docs/build/
 **/Manifest.toml
 Manifest.toml
+!test/fixtures/**/manifest.toml
 *.cov
 **/*.cov
 # checkpoints and exported bundles written by save_hlo / export_*

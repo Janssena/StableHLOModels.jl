@@ -1,0 +1,57 @@
+format_version = "1"
+kind = "stablehlo_source"
+mlir = "module.mlir"
+weights = "weights.safetensors"
+func = "main"
+
+[exporter]
+tool = "torch.export + torchax"
+torch = "2.12.0"
+torchax = "0.0.12"
+
+[[args]]
+name = "block_1.norm.weight"
+role = "weight"
+dtype = "float32"
+shape = [8]
+
+[[args]]
+name = "block_1.norm.bias"
+role = "weight"
+dtype = "float32"
+shape = [8]
+
+[[args]]
+name = "block_1.fc1.weight"
+role = "weight"
+dtype = "float32"
+shape = [16, 8]
+
+[[args]]
+name = "block_1.fc1.bias"
+role = "weight"
+dtype = "float32"
+shape = [16]
+
+[[args]]
+name = "block_1.fc2.weight"
+role = "weight"
+dtype = "float32"
+shape = [8, 16]
+
+[[args]]
+name = "block_1.fc2.bias"
+role = "weight"
+dtype = "float32"
+shape = [8]
+
+[[args]]
+name = "x"
+role = "input"
+dtype = "float32"
+shape = [5, 8]
+
+[[results]]
+name = "x"
+dtype = "float32"
+shape = [5, 8]
